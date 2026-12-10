@@ -19,61 +19,51 @@ The code follows the development of the models, including unsuccessful alternati
 
 Additional `.R`, `.py`, and notebook files document intermediate experiments.
 
-## Main experiment
 
-For authentication, the analysis uses weeks **1–6 for enrollment**, week **7 for validation and threshold selection**, and week **8 for testing**. Complete attempts are retained only when all five intervals lie between **20 and 1,000 ms**.
-
-The final hybrid score combines a Gaussian distributional hierarchical model for four key transitions with a participant-level distributional mixture model (DMM) for the fourth transition (`i -> o`). The DMM describes a mixture **across participant-specific mean timings**, rather than assuming that each participant switches between two typing states.
-
-On held-out week 8, the hybrid model obtained:
-
-| Metric | Result |
-| --- | ---: |
-| ROC-AUC | **0.9397** |
-| False acceptance rate (week-7 threshold) | **13.32%** |
-| False rejection rate (week-7 threshold) | **11.03%** |
-| ROC-AUC without the fourth transition | **0.9045** |
-
-The ablation demonstrates the benefit of **adding the fourth transition as modeled here**; it does **not** isolate whether the DMM is superior to a five-transition Gaussian model. These are research results, not deployment-level authentication guarantees.
 
 ## Requirements and setup
 
-- **Python:** `numpy`, `pandas`, `matplotlib`.
-- **R:** `brms`, `rstan`, `posterior`, `bayesplot`, `dplyr`, `tidyr`, `ggplot2`, `knitr`, and `rmarkdown`; an operational Stan/C++ toolchain is required for fitting.
-- **Upstream dataset/code:** the `data/` directory, `data/password_metadata.csv`, and `code/data_loading.py` from the [Parkinson keystroke repository](https://github.com/sparkins01/keystroke).
+- **Python:** `numpy`, `pandas`, `matplotlib` (plus the standard library for path setup).
+- **R:** `brms`, `rstan`, `posterior`, `bayesplot`, `dplyr`, `tidyr`, `ggplot2`, `knitr`, and `rmarkdown`, plus a working Stan/C++ toolchain.
+- **Upstream dataset/code:** [Parkinson's keystroke repository](https://github.com/sparkins01/keystroke), including `data/password_metadata.csv` and `code/data_loading.py`.
 
-The Python utilities expect these files to be arranged as follows:
+### Configure paths (one time)
 
-```text
-keystroke_proj/
-├── code/                  # From Parkinson's original repository
-├── data/                  # From Parkinson's original repository
-└── scripts_evo/           # Contents of this repository
-    ├── 01_prepare_data.py
-    ├── 02_explore_keystrokes.py
-    ├── 03_adjust_for_transitions.py
-    ├── 04_prior_predictive_simulation.rmd
-    ├── ...
-    └── 11_authentication.Rmd
-```
-
-For example, after obtaining the upstream repository and placing this repository's scripts in its `scripts_evo/` directory, run from `keystroke_proj/`:
+Clone both repositories. The analysis repo can be anywhere; it does **not** need to live inside the upstream dataset repo.
 
 ```bash
-python scripts_evo/01_prepare_data.py --repo-root . --password action
-python scripts_evo/02_explore_keystrokes.py --repo-root . --password action
-python scripts_evo/03_adjust_for_transitions.py --repo-root . --password action
+cd STATS_4W03_Final_Project
+python setup_keystroke_paths.py --data-root /path/to/Parkinson/keystroke
 ```
 
-The first command writes `scripts_evo/output/action_attempts.csv`. The R Markdown analyses consume that prepared file and generate model fits, diagnostics, and evaluation outputs.
+By default, outputs go to **`output/` inside this analysis repository**. The setup script creates that folder and configures the Python scripts, R notebooks and exploratory notebook to use a shared path configuration, including replacing the original machine-specific absolute paths.
 
-**Reproducibility note:** Several R Markdown notebooks still contain absolute paths from the original working machine (`/home/evo/McMaster/keystroke_proj/...`) and may rely on previously saved intermediate fits. Update those paths to your local project directory and follow the numbered notebooks in order; they are research notebooks, **not** a one-command reproducibility pipeline. Fitting the Bayesian models can be computationally expensive.
+You may choose another output location:
 
-## Scope and limitations
+```bash
+python setup_keystroke_paths.py --data-root /path/to/Parkinson/keystroke --output-root ~/research/keystroke-results
+```
 
-The experiments consider one fixed password, previously enrolled participants, and a specific chronological split. Posterior predictive checks also reveal participant-level discrepancies even where MCMC diagnostics look satisfactory. Real-world acceptance rates may differ from those measured using the study's all-pairs impostor comparisons.
+If the upstream repo is the parent directory or is in a sibling directory named `keystroke` or `keystroke_proj`, the script generally detects it automatically and can be run without options:
 
-Please refer to the associated report for model definitions, prior choices, posterior predictive checks, and the interpretation of the authentication results.
+```bash
+python setup_keystroke_paths.py
+```
+
+Use `--dry-run` to preview changes. Re-run the setup script to change either root; you do not need to manually edit the research notebooks. Paths are written to ignored `.keystroke_paths.json` and `.keystroke_paths.R` configuration files. Generated `project_paths.py` and `project_paths.R` are the shared helpers used by analysis code; **commit those helpers**, but not your local configuration files. `KEYSTROKE_DATA_ROOT` and `KEYSTROKE_OUTPUT_ROOT` environment variables can also override the configured locations.
+
+### Run the preparation scripts
+
+From the analysis repository root:
+
+```bash
+python 01_prepare_data.py --password action
+python 02_explore_keystrokes.py --password action
+python 03_adjust_for_transitions.py --password action
+```
+
+This creates `output/action_attempts.csv` and derived EDA summaries (or equivalent files in your custom output directory). The R Markdown notebooks use these outputs and are organized numerically; see the script guide above. Many notebooks load saved fits when present, and fitting the models from scratch may take substantial time. The repository records **research notebooks rather than a fully automated end-to-end pipeline**; the path setup resolves directory configuration but does not install dependencies or produce missing model fits by itself.
+
 
 ## Data acknowledgement
 
