@@ -14,3 +14,13 @@ output/
 
 # System
 .DS_Store
+
+# Generated diagrams
+hierarchical_model.dot
+hierarchical_model.png
+
+# Intermediate analysis files
+model3_i_to_o_lower_tail.csv
+
+# Archives
+*.zip
