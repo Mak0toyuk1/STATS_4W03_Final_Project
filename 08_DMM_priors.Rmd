@@ -1,0 +1,576 @@
+---
+title: "Discrete mixture model prior selection and prior simulation"
+author: "Tony"
+date: "2026-11-30"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+geometry: margin=0.85in
+fontsize: 10pt
+---
+
+```{r}
+
+
+library(dplyr)
+library(ggplot2)
+
+set.seed(20261203)
+
+# ---------------------------------------------
+# 1. Load data and retain the sampling structure
+# ---------------------------------------------
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+pp_cols <- paste0("log_pp_", 1:5)
+
+action <- read.csv(input_path) %>%
+  filter(if_all(all_of(pp_cols), is.finite)) %>%
+  mutate(participant_id = factor(participant_id))
+
+design <- action %>%
+  count(participant_id, name = "n_attempts") %>%
+  arrange(participant_id)
+
+n_people <- nrow(design)
+n_attempts <- design$n_attempts
+
+# Maps each simulated interval to its participant
+person_index <- rep(
+  seq_len(n_people),
+  times = n_attempts
+)
+
+cat("Participants:", n_people, "\n")
+cat("Total attempts:", length(person_index), "\n")
+
+# Observed summaries for later visual comparison
+observed <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    median_ms = median(exp(log_pp_4)),
+    n_fast = sum(exp(log_pp_4) < 110),
+    .groups = "drop"
+  )
+
+observed_always_slow <- sum(observed$n_fast == 0)
+
+# ---------------------------------------------
+# 2. Prior predictive simulation
+# ---------------------------------------------
+
+B <- 500
+n_show <- 12
+
+prior_stats <- data.frame(
+  draw = seq_len(B),
+  pi_fast = NA_real_,
+  fast_mean_ms = NA_real_,
+  slow_mean_ms = NA_real_,
+  mean_ratio = NA_real_,
+  tau = NA_real_,
+  sigma = NA_real_,
+  median_ms = NA_real_,
+  n_always_slow = NA_real_,
+  n_mixed = NA_real_,
+  n_always_fast = NA_real_,
+  prop_over_1000 = NA_real_
+)
+
+interval_examples <- vector("list", n_show)
+median_examples <- vector("list", n_show)
+
+for (s in seq_len(B)) {
+
+  # -----------------------------------------
+  # Draw population parameters from priors
+  # -----------------------------------------
+
+  pi_fast <- rbeta(1, 2, 2)
+
+  m <- rnorm(1, mean = log(120), sd = 0.40)
+
+  delta <- abs(rnorm(1, mean = 0, sd = 0.65))
+
+  tau <- abs(rnorm(1, mean = 0, sd = 0.30))
+
+  sigma <- rlnorm(
+    1,
+    meanlog = log(0.35),
+    sdlog = 0.45
+  )
+
+  mu_fast <- m - delta / 2
+  mu_slow <- m + delta / 2
+
+  # -----------------------------------------
+  # Assign one latent class per participant
+  # -----------------------------------------
+
+  z <- rbinom(n_people, size = 1, prob = pi_fast)
+
+  # Draw participant-specific mean log timings
+  theta <- rnorm(
+    n_people,
+    mean = ifelse(z == 1, mu_fast, mu_slow),
+    sd = tau
+  )
+
+  # -----------------------------------------
+  # Simulate all observed attempts
+  # -----------------------------------------
+
+  y_log <- rnorm(
+    length(person_index),
+    mean = theta[person_index],
+    sd = sigma
+  )
+
+  y_ms <- exp(y_log)
+
+  # Number of fast intervals for each person
+  n_fast <- tabulate(
+    person_index[y_ms < 110],
+    nbins = n_people
+  )
+
+  # -----------------------------------------
+  # Store prior predictive summaries
+  # -----------------------------------------
+
+  prior_stats$pi_fast[s] <- pi_fast
+  prior_stats$fast_mean_ms[s] <- exp(mu_fast)
+  prior_stats$slow_mean_ms[s] <- exp(mu_slow)
+  prior_stats$mean_ratio[s] <- exp(delta)
+  prior_stats$tau[s] <- tau
+  prior_stats$sigma[s] <- sigma
+
+  prior_stats$median_ms[s] <- median(y_ms)
+
+  prior_stats$n_always_slow[s] <- sum(n_fast == 0)
+
+  prior_stats$n_always_fast[s] <- sum(
+    n_fast == n_attempts
+  )
+
+  prior_stats$n_mixed[s] <- sum(
+    n_fast > 0 & n_fast < n_attempts
+  )
+
+  prior_stats$prop_over_1000[s] <- mean(y_ms > 1000)
+
+  # Keep a few full datasets for plotting
+  if (s <= n_show) {
+
+    interval_examples[[s]] <- data.frame(
+      draw = paste("Prior draw", s),
+      interval_ms = y_ms
+    )
+
+    median_examples[[s]] <- data.frame(
+      draw = paste("Prior draw", s),
+      median_ms = as.numeric(
+        tapply(y_ms, person_index, median)
+      )
+    )
+  }
+}
+
+interval_examples <- bind_rows(interval_examples)
+median_examples <- bind_rows(median_examples)
+
+cat("Prior predictive simulation complete.\n")
+
+```
+
+
+# Individual interval distributions
+
+```{r}
+
+ggplot(interval_examples, aes(x = interval_ms)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    binwidth = 12,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  facet_wrap(~draw, ncol = 4) +
+  coord_cartesian(xlim = c(0, 350)) +
+  labs(
+    title = "Prior predictive: i -> o intervals",
+    subtitle = "Each panel is one simulated dataset",
+    x = "Interval (ms)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+```
+
+
+# Distribution of participant medians 
+
+```{r}
+
+ggplot(median_examples, aes(x = median_ms)) +
+  geom_histogram(
+    binwidth = 12,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  facet_wrap(~draw, ncol = 4) +
+  coord_cartesian(xlim = c(0, 350)) +
+  labs(
+    title = "Prior predictive: participant medians",
+    subtitle = "85 simulated participants per dataset",
+    x = "Participant median i -> o interval (ms)",
+    y = "Number of participants"
+  ) +
+  theme_minimal()
+
+```
+
+# Prior predictive number of always slow participants
+
+
+```{r}
+
+ggplot(prior_stats, aes(x = n_always_slow)) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = -0.5,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = observed_always_slow,
+    color = "red",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Prior predictive: always-slow participants",
+    subtitle = "Red line indicates the observed count",
+    x = "Number of always-slow participants",
+    y = "Number of prior predictive simulations"
+  ) +
+  theme_minimal()
+
+
+```
+
+# Numerical summary 
+
+
+```{r}
+
+
+variables <- c(
+  "pi_fast",
+  "fast_mean_ms",
+  "slow_mean_ms",
+  "mean_ratio",
+  "tau",
+  "sigma",
+  "median_ms",
+  "n_always_slow",
+  "n_mixed",
+  "n_always_fast",
+  "prop_over_1000"
+)
+
+prior_summary <- t(
+  vapply(
+    prior_stats[variables],
+    quantile,
+    numeric(3),
+    probs = c(0.025, 0.5, 0.975)
+  )
+)
+
+print(round(prior_summary, 3))
+
+cat("\nObserved always-slow count:",
+    observed_always_slow, "\n")
+
+```
+
+# Prior sensitivity analysis
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# ---------------------------------------------
+# 1. Load the observed sampling structure
+# ---------------------------------------------
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+pp_cols <- paste0("log_pp_", 1:5)
+threshold_ms <- 110
+
+action <- read.csv(input_path) %>%
+  filter(if_all(all_of(pp_cols), is.finite)) %>%
+  mutate(participant_id = factor(participant_id))
+
+design <- action %>%
+  count(participant_id, name = "n_attempts") %>%
+  arrange(participant_id)
+
+n_people <- nrow(design)
+person_index <- rep(
+  seq_len(n_people),
+  times = design$n_attempts
+)
+
+observed_count <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n_fast = sum(exp(log_pp_4) < threshold_ms),
+    .groups = "drop"
+  ) %>%
+  summarise(n_always_slow = sum(n_fast == 0)) %>%
+  pull(n_always_slow)
+
+cat("Observed always-slow count:", observed_count, "\n")
+
+# ---------------------------------------------
+# 2. Define prior configurations
+# ---------------------------------------------
+
+configs <- data.frame(
+  scenario = c(
+    "Baseline",
+    "Smaller delta",
+    "Larger delta",
+    "Smaller tau",
+    "Larger tau",
+    "Smaller sigma",
+    "Larger sigma"
+  ),
+  delta_sd = c(0.65, 0.35, 1.00, 0.65, 0.65, 0.65, 0.65),
+  tau_sd = c(0.30, 0.30, 0.30, 0.15, 0.50, 0.30, 0.30),
+  sigma_median = c(0.35, 0.35, 0.35, 0.35, 0.35, 0.20, 0.50)
+)
+
+print(configs)
+
+# ---------------------------------------------
+# 3. Simulate from one prior configuration
+# ---------------------------------------------
+
+simulate_prior <- function(config, B = 1000) {
+
+  # Reuse the same random seed across scenarios
+  # to make one-at-a-time comparisons less noisy
+  set.seed(20261203)
+
+  output <- vector("list", B)
+
+  for (s in seq_len(B)) {
+
+    # Population parameters
+    pi_fast <- rbeta(1, 2, 2)
+    m <- rnorm(1, log(120), 0.4)
+
+    delta <- abs(rnorm(1, 0, config$delta_sd))
+    tau <- abs(rnorm(1, 0, config$tau_sd))
+
+    sigma <- rlnorm(
+      1,
+      meanlog = log(config$sigma_median),
+      sdlog = 0.45
+    )
+
+    mu_fast <- m - delta / 2
+    mu_slow <- m + delta / 2
+
+    # Participant-level latent classes
+    z <- rbinom(n_people, 1, pi_fast)
+
+    # Participant-specific mean log timings
+    theta <- rnorm(
+      n_people,
+      mean = ifelse(z == 1, mu_fast, mu_slow),
+      sd = tau
+    )
+
+    # Simulated individual intervals
+    y_log <- rnorm(
+      length(person_index),
+      mean = theta[person_index],
+      sd = sigma
+    )
+
+    y_ms <- exp(y_log)
+
+    n_fast <- tabulate(
+      person_index[y_ms < threshold_ms],
+      nbins = n_people
+    )
+
+    output[[s]] <- data.frame(
+      draw = s,
+      delta = delta,
+      tau = tau,
+      sigma = sigma,
+      component_ratio = exp(delta),
+      n_always_slow = sum(n_fast == 0),
+      n_always_fast = sum(n_fast == design$n_attempts),
+      n_mixed = sum(
+        n_fast > 0 & n_fast < design$n_attempts
+      ),
+      prop_over_1000 = mean(y_ms > 1000),
+
+      # Illustrative participant with median 150 ms
+      p_fast_if_median_150 = pnorm(
+        log(threshold_ms),
+        mean = log(150),
+        sd = sigma
+      )
+    )
+  }
+
+  bind_rows(output)
+}
+
+# ---------------------------------------------
+# 4. Run all configurations
+# ---------------------------------------------
+
+B <- 1000
+
+sensitivity <- bind_rows(
+  lapply(seq_len(nrow(configs)), function(i) {
+
+    result <- simulate_prior(configs[i, ], B)
+
+    result$scenario <- configs$scenario[i]
+    result
+  })
+) %>%
+  mutate(
+    scenario = factor(
+      scenario,
+      levels = configs$scenario
+    )
+  )
+
+cat("Completed:", nrow(sensitivity),
+    "prior predictive simulations\n")
+
+```
+
+# Numerical summary
+
+```{r}
+
+sensitivity_summary <- sensitivity %>%
+  group_by(scenario) %>%
+  summarise(
+    median_ratio = median(component_ratio),
+    median_tau = median(tau),
+    median_sigma = median(sigma),
+
+    median_always_slow = median(n_always_slow),
+    always_slow_lo = unname(
+      quantile(n_always_slow, 0.025)
+    ),
+    always_slow_hi = unname(
+      quantile(n_always_slow, 0.975)
+    ),
+
+    # How often do prior simulations produce
+    # at least as many always-slow people as observed?
+    prob_at_least_observed = mean(
+      n_always_slow >= observed_count
+    ),
+
+    median_p_fast_150 = median(p_fast_if_median_150),
+
+    .groups = "drop"
+  )
+
+knitr::kable(
+  sensitivity_summary,
+  digits = 3,
+  caption = "Prior predictive sensitivity across seven configurations"
+)
+
+
+```
+
+# Compare the number of always slow Participants
+
+```{r}
+
+
+ggplot(
+  sensitivity,
+  aes(x = scenario, y = n_always_slow)
+) +
+  geom_violin(
+    fill = "steelblue",
+    alpha = 0.30,
+    scale = "width"
+  ) +
+  geom_boxplot(
+    width = 0.13,
+    outlier.shape = NA
+  ) +
+  geom_hline(
+    yintercept = observed_count,
+    color = "red",
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+  coord_flip() +
+  labs(
+    title = "Prior sensitivity: always-slow participants",
+    subtitle = "1000 simulations per prior configuration",
+    x = "Prior configuration",
+    y = "Number of always-slow participants",
+    caption = "Red line = observed count"
+  ) +
+  theme_minimal()
+
+
+```
+
+# Compare the number of always fast Participants
+
+```{r}
+
+
+ggplot(
+  sensitivity,
+  aes(x = scenario, y = p_fast_if_median_150)
+) +
+  geom_violin(
+    fill = "steelblue",
+    alpha = 0.30
+  ) +
+  geom_boxplot(
+    width = 0.13,
+    outlier.shape = NA
+  ) +
+  coord_flip() +
+  labs(
+    title = "Prior sensitivity: lower-tail probabilities",
+    subtitle = "Participant with median timing of 150 ms",
+    x = "Prior configuration",
+    y = "P(i -> o interval < 110 ms)"
+  ) +
+  theme_minimal()
+
+```
+
+The prior predictive simulations suggest that our proposed two-component Gaussian mixture model is sufficiently flexible to generate both unimodal and bimodal distributions. The baseline priors appear reasonably weakly informative, allowing substantial uncertainty in component locations, separation, and variability without forcing bimodality, although the midpoint prior was informed by our exploratory data. We conducted a prior sensitivity analysis on component separation, within-component heterogeneity, and residual variability, finding that the residual standard deviation (sigma) had the greatest influence on the prior predictive number of consistently slow participants. Reducing the prior median of sigma from 0.35 to 0.20 increased the median predicted count from 5 to 18, bringing it closer to the observed 40. However, we decided to retain the baseline priors rather than tune them toward this observed statistic, thereby avoiding an additional source of double dipping. 

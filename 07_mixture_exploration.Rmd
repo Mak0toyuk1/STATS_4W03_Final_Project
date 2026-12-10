@@ -1,0 +1,801 @@
+---
+title: "Graphical exploration of mixture models"
+author: "Tony"
+date: "2026-11-30"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+geometry: margin=0.85in
+fontsize: 10pt
+---
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# Load the reconstructed, exact-match attempts
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+data <- read.csv(input_path)
+
+# Convert the five transition columns into long format
+long_data <- data %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+# Select i -> o intervals
+d4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(
+    interval_ms = exp(log_pp),
+    fast = interval_ms < 110
+  )
+
+
+
+```
+
+# Diagnosing bimodality on the individual level
+
+## Diagnosing bimodality on the individual level (none log)
+
+**Blue curves** are individual densities
+
+**Black curve** is the population density
+
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+d4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(
+    interval_ms = exp(log_pp),
+    fast = interval_ms < 110
+  )
+
+# Population density and individual participant densities
+ggplot(d4, aes(x = interval_ms)) +
+  geom_density(
+    aes(group = participant_id),
+    color = "steelblue",
+    alpha = 0.18,
+    linewidth = 0.5
+  ) +
+  geom_density(
+    color = "black",
+    linewidth = 1.2
+  ) +
+  coord_cartesian(xlim = c(0, 350)) +
+  labs(
+    title = "Population vs participant densities: i -> o",
+    x = "Interval (ms)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+# After the population-versus-individual density plot
+ggsave(
+  "figures/i_to_o_population_density.png",
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+
+```
+
+## Diagnosing the bimodality on the log scale
+
+```{r}
+
+ggplot(d4, aes(x = log_pp)) +
+  geom_density(
+    aes(group = participant_id),
+    color = "steelblue",
+    alpha = 0.12,
+    linewidth = 0.4,
+    bw = 0.18
+  ) +
+  geom_density(
+    color = "black",
+    linewidth = 1.3,
+    bw = 0.18
+  ) +
+  labs(
+    title = "Population vs participant densities: i -> o",
+    subtitle = "Log scale, common density bandwidth",
+    x = "Log interval (ms)",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+
+# After the population-versus-individual density plot
+ggsave(
+  "figures/i_to_o_population_density_2.png",
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+```
+
+## Diagnosing between participant bimodality
+
+```{r}
+
+participant_summary <- d4 %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    median_ms = median(interval_ms),
+    p_fast = mean(fast),
+    .groups = "drop"
+  )
+
+ggplot(participant_summary, aes(x = median_ms)) +
+  geom_histogram(
+    binwidth = 10,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribution of participant median i -> o intervals",
+    x = "Participant median interval (ms)",
+    y = "Number of participants"
+  ) +
+  theme_minimal()
+
+# After the histogram of participant medians
+ggsave(
+  "figures/i_to_o_participant_medians.png",
+  width = 7,
+  height = 4.5,
+  dpi = 300
+)
+
+
+```
+
+## Diagnosing bimodality within the mixed bracket (participants that exhibits both slow and fast behavior)
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Assumes d4 has already been created in the setup chunk
+# d4 contains participant_id, interval_ms, and fast
+
+# 1. Identify mixed participants
+participant_groups <- d4 %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    n_fast = sum(fast),
+    p_fast = mean(fast),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    category = case_when(
+      n_fast == 0 ~ "Always slow",
+      n_fast == n ~ "Always fast",
+      TRUE ~ "Mixed"
+    )
+  )
+
+mixed_ids <- participant_groups %>%
+  filter(category == "Mixed") %>%
+  pull(participant_id)
+
+cat("Number of mixed participants:", length(mixed_ids), "\n")
+
+# 2. Extract their observed i -> o intervals
+mixed_data <- d4 %>%
+  filter(participant_id %in% mixed_ids) %>%
+  mutate(
+    participant_id = droplevels(participant_id)
+  )
+
+# 3. Individual histograms
+ggplot(mixed_data, aes(x = interval_ms)) +
+  geom_histogram(
+    binwidth = 10,
+    boundary = 0,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 110,
+    linetype = "dashed",
+    color = "red",
+    linewidth = 0.6
+  ) +
+  facet_wrap(~ participant_id, ncol = 5) +
+  coord_cartesian(xlim = c(0, 300)) +
+  labs(
+    title = "i -> o timing distributions: mixed participants",
+    subtitle = "Dashed line indicates the 110 ms threshold",
+    x = "Interval (ms)",
+    y = "Number of observations"
+  ) +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(size = 9),
+    axis.text = element_text(size = 7)
+  )
+```
+
+Participants generally exhibit unimodality outside of a few outlier. This suggests that most of the bimodality originates from between participants and not within participants. The next step is to diagnose the bimodality at the sequence level.
+
+# Diagnosing bimodality at the sequence level
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+pp_cols <- paste0("log_pp_", 1:5)
+
+action <- read.csv(input_path) %>%
+  filter(if_all(all_of(pp_cols), is.finite)) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    i4_ms = exp(log_pp_4),
+    fast_i4 = i4_ms < 110
+  )
+
+cat("Attempts:", nrow(action), "\n")
+cat("Participants:", n_distinct(action$participant_id), "\n")
+
+```
+
+## Sequence level correlation
+
+```{r}
+
+# Center each transition within each participant
+action_dev <- action %>%
+  group_by(participant_id) %>%
+  mutate(
+    across(
+      all_of(pp_cols),
+      ~ .x - mean(.x),
+      .names = "{.col}_dev"
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    i4_dev = log_pp_4_dev,
+    other_dev = (
+      log_pp_1_dev +
+      log_pp_2_dev +
+      log_pp_3_dev +
+      log_pp_5_dev
+    ) / 4
+  )
+
+# Overall within-participant-centered correlation
+cor(
+  action_dev$i4_dev,
+  action_dev$other_dev,
+  method = "spearman"
+)
+
+# Scatterplot
+ggplot(action_dev, aes(x = other_dev, y = i4_dev)) +
+  geom_point(alpha = 0.25, size = 1.2) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    color = "red"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(
+    title = "Within-attempt timing dependence",
+    subtitle = "Deviations centered within participant and transition",
+    x = "Average deviation of the other four transitions",
+    y = "Deviation of i -> o",
+    caption = "Both axes use log milliseconds"
+  ) +
+  theme_minimal()
+
+```
+
+## Session level clustering 
+
+(Most sessions contain only 4 attempts, statistical power is low)
+
+Q :Does each participant's proportion of fast intervals remain relatively consistent between sessions, or do certain sessions contain unusually many fast or slow intervals?
+
+```{r}
+
+# Overall fast probability for each participant
+person_summary <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    n_fast = sum(fast_i4),
+    overall_p_fast = mean(fast_i4),
+    .groups = "drop"
+  )
+
+# Identify the mixed participants
+mixed_ids <- person_summary %>%
+  filter(n_fast > 0, n_fast < n) %>%
+  pull(participant_id)
+
+# Session-level proportions
+session_summary <- action %>%
+  group_by(participant_id, week, session_num) %>%
+  summarise(
+    n = n(),
+    n_fast = sum(fast_i4),
+    p_fast = mean(fast_i4),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    person_summary %>%
+      select(participant_id, overall_p_fast),
+    by = "participant_id"
+  )
+
+# Important: check how many attempts exist per session
+print(table(session_summary$n))
+
+# Plot 12 mixed participants initially
+selected_ids <- head(mixed_ids, 12)
+
+ggplot(
+  filter(session_summary, participant_id %in% selected_ids),
+  aes(x = week, y = p_fast)
+) +
+  geom_hline(
+    aes(yintercept = overall_p_fast),
+    linetype = "dashed",
+    color = "grey45"
+  ) +
+  geom_point(
+    aes(size = n, color = factor(session_num)),
+    position = position_jitter(width = 0.12, height = 0),
+    alpha = 0.8
+  ) +
+  facet_wrap(~participant_id, ncol = 3) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = c(0, 0.5, 1)
+  ) +
+  labs(
+    title = "Fast i -> o intervals by session",
+    subtitle = "Dashed line = participant's overall fast proportion",
+    x = "Week",
+    y = "Proportion of fast intervals",
+    color = "Session",
+    size = "Attempts"
+  ) +
+  theme_minimal()
+
+
+```
+
+## Same plot as above at the weekly level
+
+```{r}
+
+weekly_summary <- action %>%
+  group_by(participant_id, week) %>%
+  summarise(
+    n = n(),
+    n_fast = sum(fast_i4),
+    p_fast = mean(fast_i4),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    person_summary %>%
+      select(participant_id, overall_p_fast),
+    by = "participant_id"
+  )
+
+ggplot(
+  filter(weekly_summary, participant_id %in% mixed_ids),
+  aes(x = week, y = p_fast)
+) +
+  geom_hline(
+    aes(yintercept = overall_p_fast),
+    color = "grey50",
+    linetype = "dashed"
+  ) +
+  geom_point(aes(size = n), color = "steelblue") +
+  geom_line(
+    aes(group = participant_id),
+    alpha = 0.5,
+    color = "steelblue"
+  ) +
+  facet_wrap(~participant_id, ncol = 5) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = c(0, 0.5, 1)
+  ) +
+  labs(
+    title = "Weekly fast i -> o proportions: mixed participants",
+    subtitle = "Dashed lines show participant-level fast proportions",
+    x = "Week",
+    y = "Proportion fast",
+    size = "Attempts"
+  ) +
+  theme_minimal()
+
+```
+
+## Permutation Test: Session-Level Clustering (Shuffling Within Participants)
+
+
+The test randomly shuffles fast and slow intervals across sessions within each participant, preserving their overall fast/slow counts, to determine whether the observed number of entirely fast or entirely slow sessions exceeds what would be expected by chance.
+
+
+```{r}
+
+
+library(dplyr)
+library(ggplot2)
+
+set.seed(20261130)
+
+# ---------------------------------------------
+# 1. Load data
+# ---------------------------------------------
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+pp_cols <- paste0("log_pp_", 1:5)
+threshold_ms <- 110
+
+test_data <- read.csv(input_path) %>%
+  filter(if_all(all_of(pp_cols), is.finite)) %>%
+  mutate(
+    participant_id = as.character(participant_id),
+    fast_i4 = as.integer(exp(log_pp_4) < threshold_ms)
+  ) %>%
+  group_by(participant_id) %>%
+  mutate(
+    person_n = n(),
+    person_n_fast = sum(fast_i4)
+  ) %>%
+  ungroup() %>%
+  # Keep only participants who exhibited both states
+  filter(
+    person_n_fast > 0,
+    person_n_fast < person_n
+  ) %>%
+  group_by(participant_id, week, session_num) %>%
+  mutate(session_id = cur_group_id()) %>%
+  ungroup()
+
+# Row indices belonging to each participant/session
+person_rows <- split(
+  seq_len(nrow(test_data)),
+  test_data$participant_id
+)
+
+session_rows <- split(
+  seq_len(nrow(test_data)),
+  test_data$session_id
+)
+
+# Compare sessions with exactly 4 attempts
+test_sessions <- session_rows[
+  lengths(session_rows) == 4
+]
+
+cat("Mixed participants:", length(person_rows), "\n")
+cat("Four-attempt sessions:", length(test_sessions), "\n")
+
+# ---------------------------------------------
+# 2. Count homogeneous sessions
+# ---------------------------------------------
+
+count_sessions <- function(labels) {
+
+  fast_counts <- vapply(
+    test_sessions,
+    function(idx) sum(labels[idx]),
+    integer(1)
+  )
+
+  c(
+    all_slow = sum(fast_counts == 0),
+    all_fast = sum(fast_counts == 4),
+    homogeneous = sum(
+      fast_counts == 0 | fast_counts == 4
+    )
+  )
+}
+
+observed <- count_sessions(test_data$fast_i4)
+
+cat("\nObserved counts:\n")
+print(observed)
+
+# ---------------------------------------------
+# 3. Permutation test
+# ---------------------------------------------
+
+B <- 3000
+
+simulated <- replicate(B, {
+
+  permuted <- test_data$fast_i4
+
+  # Shuffle fast/slow labels within each participant
+  for (idx in person_rows) {
+    permuted[idx] <- sample(
+      permuted[idx],
+      length(idx),
+      replace = FALSE
+    )
+  }
+
+  count_sessions(permuted)
+})
+
+
+# ---------------------------------------------
+# 4. Compare observed vs simulated
+# ---------------------------------------------
+
+results <- data.frame(
+  statistic = names(observed),
+  observed = as.numeric(observed),
+  expected = rowMeans(simulated),
+  lower_95 = apply(simulated, 1, quantile, 0.025),
+  upper_95 = apply(simulated, 1, quantile, 0.975),
+  p_value = vapply(
+    seq_along(observed),
+    function(j) {
+      (1 + sum(simulated[j, ] >= observed[j])) /
+        (B + 1)
+    },
+    numeric(1)
+  )
+)
+
+print(results, row.names = FALSE)
+
+# ---------------------------------------------
+# 5. Plot the null distribution
+# ---------------------------------------------
+
+plot_data <- data.frame(
+  homogeneous_sessions = simulated["homogeneous", ]
+)
+
+ggplot(
+  plot_data,
+  aes(x = homogeneous_sessions)
+) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = -0.5,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = observed["homogeneous"],
+    color = "red",
+    linewidth = 1.1
+  ) +
+  labs(
+    title = "Session-level clustering permutation test",
+    subtitle = paste(
+      B,
+      "within-participant permutations"
+    ),
+    x = "Number of homogeneous sessions",
+    y = "Number of simulations",
+    caption = "Red line = observed number"
+  ) +
+  theme_minimal()
+
+```
+
+The permutation test reveals 176 entirely fast or entirely slow sessions, compared with approximately 166 expected from randomly rearranging the same observations within each participant. This suggests that fast and slow intervals are not randomly distributed across sessions but tend to cluster together, producing patterns more like FFFFSSSS than FSFSFFSS. 
+
+## Distribution of whole-password timing deviations at sequence level
+
+This diagnostic examines the distribution of whole-password timing deviations within each participant to determine whether complete typing sequences exhibit distinct fast and slow modes.
+
+
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+pp_cols <- paste0("log_pp_", 1:5)
+dev_cols <- paste0(pp_cols, "_dev")
+
+# ---------------------------------------------
+# 1. Remove participant-specific typical timings
+# ---------------------------------------------
+
+sequence_data <- action %>%
+  group_by(participant_id) %>%
+  mutate(
+    across(
+      all_of(pp_cols),
+      ~ .x - mean(.x),
+      .names = "{.col}_dev"
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    # One timing score per complete password attempt
+    sequence_score = rowMeans(
+      pick(all_of(dev_cols))
+    )
+  )
+
+# ---------------------------------------------
+# 2. Pooled sequence-level distribution
+# ---------------------------------------------
+
+ggplot(sequence_data, aes(x = sequence_score)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    binwidth = 0.08,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_density(
+    color = "black",
+    linewidth = 1
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Distribution of password-attempt timing deviations",
+    subtitle = "Centered within participant and transition",
+    x = "Mean log-timing deviation per attempt",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+# ---------------------------------------------
+# 3. Examine attempts within individual participants
+# ---------------------------------------------
+
+person_info <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    n_fast = sum(fast_i4),
+    .groups = "drop"
+  )
+
+# Start with 12 mixed participants
+selected_ids <- person_info %>%
+  filter(n_fast > 0, n_fast < n) %>%
+  slice_head(n = 12) %>%
+  pull(participant_id)
+
+ggplot(
+  filter(sequence_data,
+         participant_id %in% selected_ids),
+  aes(x = sequence_score)
+) +
+  geom_histogram(
+    binwidth = 0.12,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_wrap(~ participant_id, ncol = 4) +
+  labs(
+    title = "Whole-attempt timing distributions by participant",
+    subtitle = "One observation per password attempt",
+    x = "Mean log-timing deviation per attempt",
+    y = "Number of attempts"
+  ) +
+  theme_minimal()
+
+```
+
+
+# Keystroke level bimodality diagnostics
+
+## Distribution of Participant-Centered Keystroke Timing Deviations
+
+This diagnostic examines the distribution of keystroke timing deviations from each participant's transition-specific median to determine whether bimodality persists after accounting for individual differences in typical timing.
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# One row per keystroke interval
+keystroke_data <- action %>%
+  pivot_longer(
+    cols = all_of(pp_cols),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  group_by(participant_id, transition) %>%
+  mutate(
+    # Typical timing for this person and transition
+    typical_log_pp = median(log_pp),
+
+    # Deviation from their typical timing
+    deviation = log_pp - typical_log_pp
+  ) %>%
+  ungroup() %>%
+  mutate(
+    transition = factor(
+      transition,
+      levels = pp_cols,
+      labels = c("a -> c", "c -> t", "t -> i",
+                 "i -> o", "o -> n")
+    )
+  )
+
+# Examine the distribution of individual deviations
+ggplot(keystroke_data, aes(x = deviation)) +
+  geom_histogram(
+    aes(y = after_stat(density)),
+    binwidth = 0.1,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_density(
+    color = "black",
+    linewidth = 0.9
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_wrap(~ transition, ncol = 3) +
+  coord_cartesian(xlim = c(-1.5, 1.5)) +
+  labs(
+    title = "Individual keystroke timing deviations",
+    subtitle = "Centered on each participant's transition-specific median",
+    x = "Deviation in log timing",
+    y = "Density"
+  ) +
+  theme_minimal()
+
+ggsave(
+  "figures/participant_centered_deviations.png.png",
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+
+```
+

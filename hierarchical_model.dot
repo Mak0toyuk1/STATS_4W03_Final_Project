@@ -1,0 +1,49 @@
+
+digraph Keystroke {
+  graph [rankdir=TB, bgcolor=white, nodesep=0.36, ranksep=0.48,
+         fontname="DejaVu Sans", pad=0.2]
+  node [shape=ellipse, style=filled, fontname="DejaVu Sans", fontsize=13]
+  edge [color="#475569", arrowsize=0.65]
+
+  alpha     [label="alpha", fillcolor="#EDE9FE"]
+  delta     [label="delta_k", fillcolor="#EDE9FE"]
+  tau_mu    [label="tau_mu", fillcolor="#EDE9FE"]
+  tau_u     [label="tau_u,k", fillcolor="#EDE9FE"]
+  gamma0    [label="gamma_0", fillcolor="#EDE9FE"]
+  gamma_k   [label="gamma_k", fillcolor="#EDE9FE"]
+  tau_sigma [label="tau_sigma", fillcolor="#EDE9FE"]
+
+  subgraph cluster_participant {
+    label="Participants: i = 1, ..., N"
+    style=rounded; color="#94A3B8"
+    b_i [label="b_i", fillcolor="#DBEAFE"]
+    v_i [label="v_i", fillcolor="#DBEAFE"]
+
+    subgraph cluster_transition {
+      label="Transitions: k = 1, ..., 5"
+      style=rounded; color="#94A3B8"
+      u_ik [label="u_ik", fillcolor="#DBEAFE"]
+      mu_ik [label="mu_ik", fillcolor="#DCFCE7"]
+      log_sigma [label="log(sigma_ik)", fillcolor="#DCFCE7"]
+
+      subgraph cluster_attempt {
+        label="Attempts: a = 1, ..., n_i"
+        style=rounded; color="#CBD5E1"
+        y_iak [label="y_iak", fillcolor="#FEE2E2", color="#DC2626"]
+      }
+    }
+  }
+  tau_mu -> b_i
+  tau_u -> u_ik
+  tau_sigma -> v_i
+  alpha -> mu_ik
+  delta -> mu_ik
+  b_i -> mu_ik
+  u_ik -> mu_ik
+  gamma0 -> log_sigma
+  gamma_k -> log_sigma
+  v_i -> log_sigma
+  mu_ik -> y_iak
+  log_sigma -> y_iak
+}
+

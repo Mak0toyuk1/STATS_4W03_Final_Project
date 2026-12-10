@@ -1,0 +1,3248 @@
+---
+title: "Authentication experiment"
+
+date: "2026-12-05"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+In this document, we will conduct the authentication experiment using a chronological 6/1/1 split. We will fit the two previously developed models using data from weeks 1–6, use week 7 for validation and authentication threshold selection, and evaluate predictive performance on the held-out observations from week 8.
+
+As a robustness check, we will also conduct a shuffling experiment based on the weeks, randomly assigning six entire weeks to training, one to validation, and one to testing. By repeating this procedure across different week assignments, we can investigate how sensitive authentication performance is to the temporal structure of the data. 
+
+# Data preparation
+
+
+
+
+```{r setup, message=FALSE, warning=FALSE}
+library(dplyr)
+library(ggplot2)
+library(rstan)
+library(knitr)
+
+# --------------------------------------------------
+# 1. Load exact-match "action" attempts
+# --------------------------------------------------
+
+data_path <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/action_attempts.csv"
+)
+
+df <- read.csv(data_path, stringsAsFactors = FALSE)
+
+
+enr_i4 <- df |>
+  dplyr::filter(
+    week %in% 1:6,
+    is.finite(log_pp_4),
+    log_pp_4 >= log(20),
+    log_pp_4 <= log(1000)
+  ) |>
+  dplyr::group_by(participant_id) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    n_fast = sum(log_pp_4 < log(110)),
+    .groups = "drop"
+  )
+
+c(
+  always_slow = sum(enr_i4$n_fast == 0),
+  mixed = sum(enr_i4$n_fast > 0 &
+              enr_i4$n_fast < enr_i4$n),
+  always_fast = sum(enr_i4$n_fast == enr_i4$n),
+  total_fast = sum(enr_i4$n_fast)
+)
+
+
+cat("Dimensions:", dim(df), "\n")
+print(names(df))
+
+# Identify participant and week columns.
+# Adjust these if the CSV uses different names.
+find_col <- function(candidates) {
+  found <- intersect(candidates, names(df))
+  if (length(found) == 0) {
+    stop(
+      "Column not found. Available columns: ",
+      paste(names(df), collapse = ", ")
+    )
+  }
+  found[1]
+}
+
+id_col <- find_col(
+  c("participant", "participant_id", "pid",
+    "subject_id", "user_id")
+)
+
+week_col <- find_col(
+  c("week", "Week", "week_number", "week_num")
+)
+
+df$participant_id <- as.character(df[[id_col]])
+df$week <- as.integer(as.character(df[[week_col]]))
+
+stopifnot(
+  !anyNA(df$participant_id),
+  !anyNA(df$week),
+  all(df$week %in% 1:8)
+)
+
+# The fact that validation contains 73 participants and testing contains 75 isn't necessarily a problem. We're using a global decision threshold, so every test participant doesn't need to have validation observations.--------------------------------------------------
+# 2. Chronological 6/1/1 split
+# --------------------------------------------------
+
+df <- df %>%
+  mutate(
+    split = case_when(
+      week <= 6 ~ "enrollment",
+      week == 7 ~ "validation",
+      week == 8 ~ "test"
+    )
+  )
+
+enrollment <- df %>% filter(split == "enrollment")
+validation <- df %>% filter(split == "validation")
+test <- df %>% filter(split == "test")
+
+# --------------------------------------------------
+# 3. Dataset overview
+# --------------------------------------------------
+
+split_summary <- df %>%
+  group_by(split) %>%
+  summarise(
+    n_attempts = n(),
+    n_participants = n_distinct(participant_id),
+    .groups = "drop"
+  )
+
+kable(split_summary)
+
+# --------------------------------------------------
+# 4. Participant coverage across splits
+# --------------------------------------------------
+
+coverage <- df %>%
+  count(participant_id, split) %>%
+  tidyr::pivot_wider(
+    names_from = split,
+    values_from = n,
+    values_fill = 0
+  )
+
+kable(head(coverage, 10))
+
+cat(
+  "Participants with enrollment AND test data:",
+  sum(coverage$enrollment > 0 & coverage$test > 0),
+  "\n"
+)
+
+cat(
+  "Participants with >= 5 enrollment attempts",
+  "and >= 1 test attempt:",
+  sum(coverage$enrollment >= 5 & coverage$test >= 1),
+  "\n"
+)
+
+# --------------------------------------------------
+# 5. Check the five timing transitions
+# --------------------------------------------------
+
+pp_cols <- paste0("log_pp_", 1:5)
+
+stopifnot(all(pp_cols %in% names(df)))
+
+missing_summary <- data.frame(
+  transition = pp_cols,
+  missing_enrollment = sapply(
+    enrollment[pp_cols],
+    function(x) sum(!is.finite(x))
+  ),
+  missing_validation = sapply(
+    validation[pp_cols],
+    function(x) sum(!is.finite(x))
+  ),
+  missing_test = sapply(
+    test[pp_cols],
+    function(x) sum(!is.finite(x))
+  )
+)
+
+kable(missing_summary)
+```
+
+
+## Examining data loss on the i -> o transition
+
+```{r transition4-coverage}
+# --------------------------------------------------
+# Transition 4: inspect the existing 20-500 ms rule
+# --------------------------------------------------
+
+df <- df %>%
+  mutate(
+    pp4_ms = exp(log_pp_4),
+    pp4_valid = is.finite(pp4_ms) &
+                pp4_ms >= 20 &
+                pp4_ms <= 500
+  )
+
+range_summary <- df %>%
+  group_by(split) %>%
+  summarise(
+    n_total = n(),
+    below_20 = sum(pp4_ms < 20, na.rm = TRUE),
+    within_range = sum(pp4_valid),
+    above_500 = sum(pp4_ms > 500, na.rm = TRUE),
+    percent_retained = 100 * mean(pp4_valid),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  range_summary,
+  digits = 2,
+  caption = "Transition 4 measurement-range audit"
+)
+
+# --------------------------------------------------
+# Enrollment data for the hierarchical DMM
+# --------------------------------------------------
+
+enrollment_dmm <- df %>%
+  filter(split == "enrollment", pp4_valid)
+
+# Stable participant index based on enrollment only
+participant_levels <- sort(unique(enrollment$participant_id))
+
+enrollment_dmm <- enrollment_dmm %>%
+  mutate(
+    pid = match(participant_id, participant_levels)
+  )
+
+stopifnot(
+  !anyNA(enrollment_dmm$pid)
+)
+
+cat(
+  "DMM enrollment observations:",
+  nrow(enrollment_dmm), "\n"
+)
+
+cat(
+  "DMM enrollment participants:",
+  n_distinct(enrollment_dmm$participant_id), "\n"
+)
+
+# Check whether any participant lost all transition-4 data
+setdiff(
+  participant_levels,
+  unique(enrollment_dmm$participant_id)
+)
+```
+
+## Examining data loss on all other transitions
+
+```{r}
+# Measurement-range audit for all five transitions
+
+range_audit <- df %>%
+  select(split, all_of(pp_cols)) %>%
+  tidyr::pivot_longer(
+    cols = all_of(pp_cols),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    pp_ms = exp(log_pp),
+    status = case_when(
+      pp_ms < 20 ~ "Below 20 ms",
+      pp_ms > 500 ~ "Above 500 ms",
+      TRUE ~ "Within range"
+    )
+  ) %>%
+  count(split, transition, status) %>%
+  tidyr::pivot_wider(
+    names_from = status,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  arrange(transition, split)
+
+knitr::kable(
+  range_audit,
+  caption = "Measurement-range audit by transition and split"
+)
+```
+
+After applying the 20-500 ms trim to all other transitions, we found that we would lose a substantial amount of data is transitions 2-3, we therefore loosen the interval to 20-1000ms.
+
+## Examining data loss on the new interval
+
+```{r}
+
+
+# ============================================================
+# Measurement-range audit: 20-1000 ms
+# All five transitions, by dataset split
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(knitr)
+
+lower_ms <- 20
+upper_ms <- 1000
+
+pp_cols <- paste0("log_pp_", 1:5)
+
+
+# ============================================================
+# 20-1000 ms audit by transition and split
+# ============================================================
+
+range_audit_1000 <- df %>%
+  select(split, all_of(pp_cols)) %>%
+  tidyr::pivot_longer(
+    cols = all_of(pp_cols),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(pp_ms = exp(log_pp)) %>%
+  group_by(split, transition) %>%
+  summarise(
+    total = n(),
+    below_20 = sum(pp_ms < 20, na.rm = TRUE),
+    above_1000 = sum(pp_ms > 1000, na.rm = TRUE),
+    non_finite = sum(!is.finite(pp_ms)),
+    within_range = sum(
+      is.finite(pp_ms) &
+      pp_ms >= 20 &
+      pp_ms <= 1000
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    excluded = total - within_range,
+    excluded_pct = 100 * excluded / total
+  ) %>%
+  arrange(transition, split)
+
+knitr::kable(
+  range_audit_1000,
+  digits = 2,
+  caption = "20-1000 ms audit by transition and split"
+)
+
+
+# 2. Count complete attempts with all five
+#    transitions inside 20-1000 ms
+valid_matrix <- sapply(pp_cols, function(col) {
+  x <- exp(df[[col]])
+  is.finite(x) & x >= lower_ms & x <= upper_ms
+})
+
+df$all_five_valid_1000 <- rowSums(valid_matrix) == 5
+
+joint_coverage_1000 <- df %>%
+  group_by(split) %>%
+  summarise(
+    total_attempts = n(),
+    retained = sum(all_five_valid_1000),
+    excluded = sum(!all_five_valid_1000),
+    retained_pct = 100 * mean(all_five_valid_1000),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  joint_coverage_1000,
+  digits = 2,
+  caption = "Complete attempts retained under 20-1000 ms"
+)
+
+# 3. Check participant coverage after cleaning
+participant_coverage_1000 <- df %>%
+  filter(all_five_valid_1000) %>%
+  group_by(split) %>%
+  summarise(
+    participants_retained = n_distinct(participant_id),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  participant_coverage_1000,
+  caption = "Participants retained after joint cleaning"
+)
+
+```
+
+# Model fitting
+
+## Enrollment
+
+### Data preparation
+```{r}
+
+# ============================================================
+# AUTHENTICATION: ENROLLMENT DATA
+# Weeks 1-6, 20-1000 ms
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(rstan)
+library(knitr)
+
+rstan::rstan_options(auto_write = TRUE)
+options(mc.cores = 4)
+
+input_path <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/action_attempts.csv"
+)
+
+auth_dir <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/authentication_611"
+)
+
+dir.create(auth_dir, recursive = TRUE, showWarnings = FALSE)
+
+df <- read.csv(input_path, stringsAsFactors = FALSE)
+df$participant_id <- as.character(df$participant_id)
+
+enrollment <- df %>%
+  filter(week %in% 1:6)
+
+participant_levels <- sort(unique(enrollment$participant_id))
+I <- length(participant_levels)
+
+lower_log <- log(20)
+upper_log <- log(1000)
+
+# ------------------------------------------------------------
+# Model 3: transitions 1, 2, 3 and 5
+# ------------------------------------------------------------
+
+model3_transitions <- c(
+  "log_pp_1", "log_pp_2",
+  "log_pp_3", "log_pp_5"
+)
+
+train_m3 <- enrollment %>%
+  select(participant_id, all_of(model3_transitions)) %>%
+  pivot_longer(
+    cols = all_of(model3_transitions),
+    names_to = "transition",
+    values_to = "y"
+  ) %>%
+  filter(
+    is.finite(y),
+    y >= lower_log,
+    y <= upper_log
+  ) %>%
+  mutate(
+    pid = match(participant_id, participant_levels),
+    k = match(transition, model3_transitions)
+  )
+
+stan_data_m3 <- list(
+  N = nrow(train_m3),
+  I = I,
+  K = length(model3_transitions),
+  pid = as.integer(train_m3$pid),
+  k = as.integer(train_m3$k),
+  y = as.numeric(train_m3$y)
+)
+
+# ------------------------------------------------------------
+# Participant-level DMM: transition 4
+# ------------------------------------------------------------
+
+train_dmm <- enrollment %>%
+  filter(
+    is.finite(log_pp_4),
+    log_pp_4 >= lower_log,
+    log_pp_4 <= upper_log
+  ) %>%
+  mutate(
+    pid = match(participant_id, participant_levels)
+  )
+
+y_by_person <- split(
+  train_dmm$log_pp_4,
+  factor(train_dmm$pid, levels = seq_len(I))
+)
+
+n_i <- lengths(y_by_person)
+
+stopifnot(
+  I == 85,
+  all(n_i > 0),
+  !anyNA(train_m3$pid),
+  !anyNA(train_dmm$pid)
+)
+
+stan_data_dmm <- list(
+  I = I,
+  n_i = as.integer(n_i),
+  y_bar = vapply(y_by_person, mean, numeric(1)),
+  sse = vapply(
+    y_by_person,
+    function(y) sum((y - mean(y))^2),
+    numeric(1)
+  ),
+  lower_log = lower_log,
+  upper_log = upper_log,
+  fast_log = log(110)
+)
+
+# Preserve identity mapping for future scoring
+saveRDS(
+  list(
+    participant_levels = participant_levels,
+    model3_transitions = model3_transitions,
+    lower_ms = 20,
+    upper_ms = 1000
+  ),
+  file.path(auth_dir, "enrollment_metadata.rds")
+)
+
+cat("Enrollment participants:", I, "\n")
+cat("Model 3 measurements:", stan_data_m3$N, "\n")
+cat("DMM measurements:", sum(n_i), "\n")
+
+
+```
+
+### Fitting model 3
+
+```{r}
+
+
+
+# ============================================================
+# MODEL 3: BRMS ENROLLMENT-ONLY FIT
+# Original Model 3 hierarchy and priors
+# ============================================================
+
+library(brms)
+library(dplyr)
+library(tidyr)
+
+model3_transitions <- c(
+  "log_pp_1", "log_pp_2",
+  "log_pp_3", "log_pp_5"
+)
+
+# 1. Enrollment data only
+model3_data <- df %>%
+  filter(week >= 1, week <= 6) %>%
+  select(participant_id, week, all_of(model3_transitions)) %>%
+  pivot_longer(
+    cols = all_of(model3_transitions),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  filter(
+    is.finite(log_pp),
+    log_pp >= log(20),
+    log_pp <= log(1000)
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = model3_transitions
+    )
+  )
+
+stopifnot(
+  nrow(model3_data) == 7153,
+  nlevels(model3_data$participant_id) == 85,
+  nlevels(model3_data$transition) == 4,
+  all(model3_data$week <= 6)
+)
+
+# 2. Original Model 3 structure
+formula_m3 <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 + transition || participant_id),
+
+  sigma ~ 0 + Intercept + transition +
+    (1 | participant_id)
+)
+
+# 3. Original priors
+priors_m3 <- c(
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b", coef = "Intercept"
+  ),
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd", group = "participant_id"
+  ),
+  set_prior(
+    "normal(-0.693147, 0.45)",
+    class = "b",
+    coef = "Intercept", dpar = "sigma"
+  ),
+  set_prior(
+    "normal(0, 0.3)",
+    class = "b", dpar = "sigma"
+  ),
+  set_prior(
+    "normal(0, 0.3)",
+    class = "sd",
+    group = "participant_id", dpar = "sigma"
+  )
+)
+
+# 4. Fit
+fit_auth_m3 <- brm(
+  formula = formula_m3,
+  data = model3_data,
+  family = gaussian(),
+  prior = priors_m3,
+  backend = "rstan",
+
+  chains = 4,
+  cores = 4,
+  iter = 4000,
+  warmup = 2000,
+  seed = 20261208,
+
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+
+  file = file.path(
+    auth_dir,
+    "model3_brms_enrollment_original_priors_v1"
+  ),
+  file_refit = "on_change",
+  refresh = 250
+)
+
+# 5. Diagnostics
+print(summary(fit_auth_m3))
+
+np <- brms::nuts_params(fit_auth_m3)
+
+cat(
+  "Divergences:",
+  sum(np$Value[np$Parameter == "divergent__"]),
+  "\n"
+)
+
+
+```
+
+### Hierarchical DMM fitting
+
+```{r}
+
+# ============================================================
+# PARTICIPANT-LEVEL DMM: TRANSITION 4
+# ============================================================
+
+dmm_source <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/hierarchical_dmm_i4_trim500/",
+  "participant_DMM_clean20_500.stan"
+)
+
+if (!file.exists(dmm_source)) {
+  stop(
+    "Original participant-level DMM Stan source not found. ",
+    "Check dmm_source or save stan_code_person ",
+    "from the earlier model-development Rmd."
+  )
+}
+
+dmm_fit_file <- file.path(
+  auth_dir, "participant_DMM_enrollment_fit.rds"
+)
+
+if (file.exists(dmm_fit_file)) {
+
+  fit_auth_dmm <- readRDS(dmm_fit_file)
+
+} else {
+
+  compiled_dmm <- rstan::stan_model(
+    file = dmm_source
+  )
+
+  fit_auth_dmm <- rstan::sampling(
+    object = compiled_dmm,
+    data = stan_data_dmm,
+    chains = 4,
+    iter = 4000,
+    warmup = 2000,
+    cores = 4,
+    seed = 20261209,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  saveRDS(fit_auth_dmm, dmm_fit_file)
+}
+
+print(
+  fit_auth_dmm,
+  pars = c(
+    "pi_fast",
+    "m",
+    "delta",
+    "tau_mu",
+    "gamma0",
+    "omega",
+    "mu_fast_pop",
+    "mu_slow_pop"
+  )
+)
+
+```
+
+## validation
+
+In this experiment, we validate every participant $p_i$ to every other participant $p_j$, $i \neq j$. For example, we would decide on a threshold then for a given participant 12's typing pattern, we compare every participant typing pattern against 12's typing pattern.
+
+```{r}
+
+# ============================================================
+# VALIDATION: ALL-PAIRS AUTHENTICATION CLAIMS
+# Week 7, 20-1000 ms
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(knitr)
+
+pp_cols <- paste0("log_pp_", 1:5)
+
+# ------------------------------------------------------------
+# 1. Prepare week-7 validation attempts
+# ------------------------------------------------------------
+
+val <- df %>%
+  filter(week == 7) %>%
+  mutate(
+    participant_id = as.character(participant_id)
+  ) %>%
+  filter(
+    if_all(
+      all_of(pp_cols),
+      ~ is.finite(.x) &
+        .x >= log(20) &
+        .x <= log(1000)
+    )
+  ) %>%
+  mutate(attempt_id = row_number())
+
+# Use enrollment identities only
+enrolled_ids <- as.character(participant_levels)
+
+stopifnot(
+  nrow(val) == 259,
+  length(enrolled_ids) == 85,
+  !anyDuplicated(enrolled_ids),
+  all(val$participant_id %in% enrolled_ids)
+)
+
+# ------------------------------------------------------------
+# 2. Compare every attempt against every enrolled identity
+# ------------------------------------------------------------
+
+validation_claims <- tidyr::crossing(
+  attempt_id = val$attempt_id,
+  claimed_id = enrolled_ids
+) %>%
+  left_join(
+    val %>%
+      transmute(
+        attempt_id,
+        true_id = participant_id
+      ),
+    by = "attempt_id"
+  ) %>%
+  mutate(
+    is_genuine = claimed_id == true_id
+  ) %>%
+  arrange(attempt_id, claimed_id)
+
+# ------------------------------------------------------------
+# 3. Verify claim construction
+# ------------------------------------------------------------
+
+n_genuine <- sum(validation_claims$is_genuine)
+n_impostor <- sum(!validation_claims$is_genuine)
+
+stopifnot(
+  nrow(validation_claims) == 259 * 85,
+  n_genuine == 259,
+  n_impostor == 259 * 84,
+  all(
+    table(validation_claims$attempt_id) ==
+      length(enrolled_ids)
+  )
+)
+
+summary_claims <- data.frame(
+  Type = c("Genuine", "Impostor", "Total"),
+  Claims = c(
+    n_genuine,
+    n_impostor,
+    nrow(validation_claims)
+  )
+)
+
+knitr::kable(
+  summary_claims,
+  caption = "All-pairs week-7 validation claims"
+)
+
+# ------------------------------------------------------------
+# 4. Save data for subsequent likelihood scoring
+# ------------------------------------------------------------
+
+saveRDS(
+  validation_claims,
+  file.path(auth_dir, "validation_claims_all_pairs.rds")
+)
+
+saveRDS(
+  val,
+  file.path(auth_dir, "validation_attempts.rds")
+)
+
+# Preview
+head(validation_claims, 10)
+
+```
+
+## Testing/prediction
+
+### Sampling from posterior
+
+```{r}
+
+# ============================================================
+# HYBRID AUTHENTICATION: POSTERIOR PREPARATION
+# Run after fitting both enrollment-only models
+# ============================================================
+
+library(brms)
+library(rstan)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+
+stopifnot(
+  exists("fit_auth_m3"),
+  exists("fit_auth_dmm"),
+  exists("model3_data"),
+  exists("validation_claims")
+)
+
+enrolled_ids <- as.character(participant_levels)
+I <- length(enrolled_ids)
+
+model3_transitions <- c(
+  "log_pp_1", "log_pp_2",
+  "log_pp_3", "log_pp_5"
+)
+
+stopifnot(I == 85)
+
+set.seed(20261208)
+N_DRAWS <- 1000L
+
+# One row for each participant-transition combination.
+# Ordering: all 85 participants for transition 1,
+# then all 85 for transition 2, etc.
+
+prediction_grid <- data.frame(
+  participant_id = factor(
+    rep(enrolled_ids, times = 4),
+    levels = levels(model3_data$participant_id)
+  ),
+  transition = factor(
+    rep(model3_transitions, each = I),
+    levels = levels(model3_data$transition)
+  )
+)
+
+stopifnot(
+  !anyNA(prediction_grid$participant_id),
+  !anyNA(prediction_grid$transition)
+)
+
+# ------------------------------------------------------------
+# A. Model 3 posterior draws
+# ------------------------------------------------------------
+
+n_total_m3 <- nrow(as.matrix(fit_auth_m3))
+
+draw_ids_m3 <- sort(sample.int(
+  n_total_m3,
+  size = min(N_DRAWS, n_total_m3)
+))
+
+# Posterior draws: log-timing means
+mu_m3 <- brms::posterior_linpred(
+  fit_auth_m3,
+  newdata = prediction_grid,
+  dpar = "mu",
+  transform = TRUE,
+  re_formula = NULL,
+  draw_ids = draw_ids_m3
+)
+
+# SAME draws: residual SD on log-timing scale
+sigma_m3 <- brms::posterior_linpred(
+  fit_auth_m3,
+  newdata = prediction_grid,
+  dpar = "sigma",
+  transform = TRUE,
+  re_formula = NULL,
+  draw_ids = draw_ids_m3
+)
+
+stopifnot(
+  identical(dim(mu_m3), dim(sigma_m3)),
+  ncol(mu_m3) == I * 4,
+  all(is.finite(mu_m3)),
+  all(is.finite(sigma_m3)),
+  all(sigma_m3 > 0)
+)
+
+# ------------------------------------------------------------
+# B. Participant-level DMM posterior draws
+# ------------------------------------------------------------
+
+dmm_post <- rstan::extract(
+  fit_auth_dmm,
+  pars = c("theta_rep", "sigma_i"),
+  permuted = TRUE
+)
+
+# theta_rep contains draws of each participant's
+# posterior mean, conditional on enrollment data.
+# It is NOT a new synthetic authentication attempt.
+
+stopifnot(
+  is.matrix(dmm_post$theta_rep),
+  is.matrix(dmm_post$sigma_i),
+  identical(
+    dim(dmm_post$theta_rep),
+    dim(dmm_post$sigma_i)
+  ),
+  ncol(dmm_post$theta_rep) == I
+)
+
+draw_ids_dmm <- sort(sample.int(
+  nrow(dmm_post$theta_rep),
+  size = min(N_DRAWS, nrow(dmm_post$theta_rep))
+))
+
+theta_dmm <- dmm_post$theta_rep[
+  draw_ids_dmm, , drop = FALSE
+]
+
+sigma_dmm <- dmm_post$sigma_i[
+  draw_ids_dmm, , drop = FALSE
+]
+
+stopifnot(
+  all(is.finite(theta_dmm)),
+  all(is.finite(sigma_dmm)),
+  all(sigma_dmm > 0)
+)
+
+cat(
+  "Model 3 draws:", nrow(mu_m3), "\n",
+  "DMM draws:", nrow(theta_dmm), "\n",
+  "Enrollment identities:", I, "\n"
+)
+
+```
+
+
+### Calculating likelihood ratios 
+
+```{r}
+
+# ============================================================
+# HYBRID POSTERIOR PREDICTIVE SCORING
+# ============================================================
+
+# Stable log(mean(exp(x))) by column
+col_log_mean_exp <- function(x) {
+  m <- apply(x, 2, max)
+  m + log(colMeans(exp(sweep(x, 2, m, "-"))))
+}
+
+# Stable log(sum(exp(x)))
+log_sum_exp <- function(x) {
+  m <- max(x)
+  m + log(sum(exp(x - m)))
+}
+
+score_attempts <- function(attempts) {
+
+  A <- nrow(attempts)
+
+  stopifnot(
+    A > 0,
+    all(as.character(attempts$participant_id) %in%
+          enrolled_ids),
+    all(vapply(
+      attempts[, paste0("log_pp_", 1:5), drop = FALSE],
+      function(x) all(
+        is.finite(x) &
+        x >= log(20) &
+        x <= log(1000)
+      ),
+      logical(1)
+    ))
+  )
+
+  y_m3 <- as.matrix(
+    attempts[, model3_transitions, drop = FALSE]
+  )
+
+  y_dmm <- attempts$log_pp_4
+
+  S3 <- nrow(mu_m3)
+  S4 <- nrow(theta_dmm)
+
+  logp_m3 <- matrix(NA_real_, A, I)
+  logp_dmm <- matrix(NA_real_, A, I)
+
+  # ----------------------------------------------------------
+  # 1. Score each attempt under each enrolled identity
+  # ----------------------------------------------------------
+
+  for (i in seq_len(I)) {
+
+    # MODEL 3: four-dimensional joint predictive density
+    loglik_draws <- matrix(0, nrow = S3, ncol = A)
+
+    for (k in seq_along(model3_transitions)) {
+
+      # Position of identity i, transition k in prediction_grid
+      col_idx <- (k - 1L) * I + i
+
+      loglik_k <- dnorm(
+        rep(y_m3[, k], each = S3),
+        mean = mu_m3[, col_idx],
+        sd = sigma_m3[, col_idx],
+        log = TRUE
+      )
+
+      loglik_draws <- loglik_draws +
+        matrix(loglik_k, nrow = S3, ncol = A)
+    }
+
+    # Average JOINT likelihood over posterior draws
+    logp_m3[, i] <- col_log_mean_exp(loglik_draws)
+
+    # DMM: participant-specific predictive density
+    loglik_dmm <- matrix(
+      dnorm(
+        rep(y_dmm, each = S4),
+        mean = theta_dmm[, i],
+        sd = sigma_dmm[, i],
+        log = TRUE
+      ),
+      nrow = S4,
+      ncol = A
+    )
+
+    logp_dmm[, i] <- col_log_mean_exp(loglik_dmm)
+  }
+
+  # ----------------------------------------------------------
+  # 2. Combine the separately fitted models
+  # ----------------------------------------------------------
+
+  logp_joint <- logp_m3 + logp_dmm
+
+  # ----------------------------------------------------------
+  # 3. Impostor background excludes the claimed identity
+  # ----------------------------------------------------------
+
+  logp_background <- matrix(NA_real_, A, I)
+
+  for (i in seq_len(I)) {
+    logp_background[, i] <- apply(
+      logp_joint[, -i, drop = FALSE],
+      1,
+      log_sum_exp
+    ) - log(I - 1)
+  }
+
+  # Positive score favors the claimed participant
+  llr <- logp_joint - logp_background
+
+  # ----------------------------------------------------------
+  # 4. Convert score matrix into an all-claims table
+  # ----------------------------------------------------------
+
+  result <- data.frame(
+    attempt_id = rep(attempts$attempt_id, times = I),
+
+    true_id = rep(
+      as.character(attempts$participant_id),
+      times = I
+    ),
+
+    claimed_id = rep(enrolled_ids, each = A),
+
+    log_p_claim = as.vector(logp_joint),
+    log_p_background = as.vector(logp_background),
+    score = as.vector(llr)
+  )
+
+  result$is_genuine <-
+    result$true_id == result$claimed_id
+
+  stopifnot(
+    nrow(result) == A * I,
+    all(is.finite(result$score)),
+    sum(result$is_genuine) == A
+  )
+
+  result
+}
+
+
+```
+
+
+### Choosing threshold
+
+The threshold was selected where the false acceptance rate (FAR) and false rejection rate (FRR) are closest:
+
+```{r}
+
+# ============================================================
+# WEEK 7 VALIDATION
+# ============================================================
+
+validation_scores <- score_attempts(val)
+
+stopifnot(
+  nrow(validation_scores) == nrow(validation_claims),
+  sum(validation_scores$is_genuine) == 259
+)
+
+saveRDS(
+  validation_scores,
+  file.path(auth_dir, "validation_scores.rds")
+)
+
+# ------------------------------------------------------------
+# Performance functions
+# ------------------------------------------------------------
+
+calculate_auc <- function(x) {
+  n_g <- sum(x$is_genuine)
+  n_i <- sum(!x$is_genuine)
+
+  ranks <- rank(x$score, ties.method = "average")
+
+  (sum(ranks[x$is_genuine]) -
+     n_g * (n_g + 1) / 2) / (n_g * n_i)
+}
+
+make_roc <- function(x) {
+  x <- x[order(x$score, decreasing = TRUE), ]
+
+  n_g <- sum(x$is_genuine)
+  n_i <- sum(!x$is_genuine)
+
+  tp <- cumsum(x$is_genuine)
+  fp <- cumsum(!x$is_genuine)
+
+  # Keep the last observation for each unique threshold
+  keep <- !duplicated(x$score, fromLast = TRUE)
+
+  data.frame(
+    threshold = c(Inf, x$score[keep]),
+    TPR = c(0, tp[keep] / n_g),
+    FAR = c(0, fp[keep] / n_i),
+    FRR = c(1, 1 - tp[keep] / n_g)
+  )
+}
+
+operating_rates <- function(x, threshold) {
+  data.frame(
+    FAR = mean(
+      x$score[!x$is_genuine] >= threshold
+    ),
+    FRR = mean(
+      x$score[x$is_genuine] < threshold
+    )
+  )
+}
+
+# ------------------------------------------------------------
+# Validation discrimination
+# ------------------------------------------------------------
+
+val_auc <- calculate_auc(validation_scores)
+roc_val <- make_roc(validation_scores)
+
+# Approximate equal-error operating point
+eer_idx <- which.min(abs(roc_val$FAR - roc_val$FRR))
+eer_threshold <- roc_val$threshold[eer_idx]
+
+val_eer <- mean(c(
+  roc_val$FAR[eer_idx],
+  roc_val$FRR[eer_idx]
+))
+
+cat("Validation ROC-AUC:", round(val_auc, 4), "\n")
+cat("Validation approximate EER:", round(val_eer, 4), "\n")
+cat("Validation EER threshold:", round(eer_threshold, 4), "\n")
+
+print(operating_rates(
+  validation_scores, eer_threshold
+))
+
+# Plot ROC curve
+ggplot(roc_val, aes(x = FAR, y = TPR)) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(
+    slope = 1, intercept = 0, linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Week 7: Hybrid authentication ROC",
+    subtitle = paste("AUC =", round(val_auc, 3)),
+    x = "False acceptance rate",
+    y = "True acceptance rate"
+  ) +
+  theme_minimal()
+
+# Genuine versus impostor score distributions
+ggplot(
+  validation_scores,
+  aes(
+    x = score,
+    color = ifelse(is_genuine, "Genuine", "Impostor")
+  )
+) +
+  geom_density(linewidth = 0.8) +
+  geom_vline(
+    xintercept = eer_threshold,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Week 7: Authentication score distributions",
+    x = "Log-likelihood ratio",
+    y = "Density",
+    color = "Claim"
+  ) +
+  theme_minimal()
+
+# Freeze validation-derived threshold
+saveRDS(
+  list(
+    threshold = eer_threshold,
+    validation_auc = val_auc,
+    validation_eer = val_eer
+  ),
+  file.path(auth_dir, "validation_threshold.rds")
+)
+
+
+```
+
+## Authentication
+
+```{r}
+
+# ============================================================
+# WEEK 8: HELD-OUT AUTHENTICATION TEST
+# ============================================================
+
+test <- df %>%
+  filter(week == 8) %>%
+  mutate(
+    participant_id = as.character(participant_id)
+  ) %>%
+  filter(
+    if_all(
+      all_of(paste0("log_pp_", 1:5)),
+      ~ is.finite(.x) &
+        .x >= log(20) &
+        .x <= log(1000)
+    )
+  ) %>%
+  mutate(attempt_id = row_number())
+
+stopifnot(
+  nrow(test) == 272,
+  all(test$participant_id %in% enrolled_ids)
+)
+
+# Use enrollment model fits; no refitting
+test_scores <- score_attempts(test)
+
+stopifnot(
+  nrow(test_scores) == 272 * 85,
+  sum(test_scores$is_genuine) == 272
+)
+
+# Retrieve the threshold selected using week 7
+locked_threshold <- readRDS(
+  file.path(auth_dir, "validation_threshold.rds")
+)$threshold
+
+test_auc <- calculate_auc(test_scores)
+
+# Locked-threshold results
+val_rates <- operating_rates(
+  validation_scores, locked_threshold
+)
+
+test_rates <- operating_rates(
+  test_scores, locked_threshold
+)
+
+results <- data.frame(
+  Split = c("Validation", "Test"),
+  AUC = c(val_auc, test_auc),
+  FAR = c(val_rates$FAR, test_rates$FAR),
+  FRR = c(val_rates$FRR, test_rates$FRR)
+)
+
+print(knitr::kable(
+  results,
+  digits = 4,
+  caption = "Authentication performance at the locked threshold"
+))
+
+# Descriptive test EER; does NOT replace the locked threshold
+roc_test <- make_roc(test_scores)
+
+test_eer_idx <- which.min(
+  abs(roc_test$FAR - roc_test$FRR)
+)
+
+test_eer <- mean(c(
+  roc_test$FAR[test_eer_idx],
+  roc_test$FRR[test_eer_idx]
+))
+
+cat("Held-out ROC-AUC:", round(test_auc, 4), "\n")
+cat("Descriptive test EER:", round(test_eer, 4), "\n")
+
+# Validation versus test ROC
+roc_compare <- bind_rows(
+  mutate(roc_val, Split = "Validation"),
+  mutate(roc_test, Split = "Test")
+)
+
+ggplot(
+  roc_compare,
+  aes(x = FAR, y = TPR, color = Split)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(
+    slope = 1, intercept = 0, linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Hybrid authentication: Validation versus test",
+    x = "False acceptance rate",
+    y = "True acceptance rate"
+  ) +
+  theme_minimal()
+
+saveRDS(
+  test_scores,
+  file.path(auth_dir, "test_scores.rds")
+)
+
+write.csv(
+  results,
+  file.path(auth_dir, "authentication_results.csv"),
+  row.names = FALSE
+)
+
+
+```
+
+## Participant level cluster bootstrap
+
+To quantify uncertainty in our held-out authentication results, we performed a participant-level cluster bootstrap using the week-8 test data. Rather than treating all 23,120 authentication claims as independent observations, we randomly sampled the 75 test participants with replacement, retaining all genuine and impostor comparisons associated with each sampled participant. We repeated this procedure 2,000 times, recalculating the ROC-AUC, false acceptance rate (FAR), and false rejection rate (FRR) for each bootstrap sample. Essentially, we're asking what our authentication results might look like if we had tested a different sample of participants from the same population.
+
+```{r}
+
+
+# ============================================================
+# PARTICIPANT-LEVEL CLUSTER BOOTSTRAP
+# Week 8 authentication: AUC, FAR, FRR
+# ============================================================
+
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+set.seed(20261208)
+
+B <- 2000L
+
+# Use the existing held-out test results
+scores <- test_scores
+
+# Use the threshold selected from week 7
+threshold <- readRDS(
+  file.path(auth_dir, "validation_threshold.rds")
+)$threshold
+
+stopifnot(
+  all(c("true_id", "score", "is_genuine") %in%
+        names(scores)),
+  all(is.finite(scores$score)),
+  !anyNA(scores$is_genuine),
+  is.finite(threshold)
+)
+
+# ------------------------------------------------------------
+# 1. Identify participant clusters
+# ------------------------------------------------------------
+
+cluster_ids <- sort(unique(
+  as.character(scores$true_id)
+))
+
+K <- length(cluster_ids)
+
+cat("Participants:", K, "\n")
+cat("Claims:", nrow(scores), "\n")
+cat("Bootstrap replicates:", B, "\n")
+cat("Frozen threshold:", threshold, "\n")
+
+stopifnot(K == 75)
+
+# Sort once for efficient repeated AUC calculations
+s <- scores[order(scores$score), , drop = FALSE]
+
+cluster_index <- match(
+  as.character(s$true_id),
+  cluster_ids
+)
+
+genuine <- as.logical(s$is_genuine)
+accepted <- s$score >= threshold
+
+# Handle tied likelihood-ratio scores if present
+has_ties <- anyDuplicated(s$score) > 0L
+
+if (has_ties) {
+  score_groups <- cumsum(
+    c(TRUE, diff(s$score) != 0)
+  )
+}
+
+# ------------------------------------------------------------
+# 2. Calculate weighted performance metrics
+# ------------------------------------------------------------
+
+weighted_metrics <- function(cluster_counts) {
+
+  # Every row inherits the multiplicity of its
+  # true participant in the bootstrap sample
+  w <- cluster_counts[cluster_index]
+
+  wg <- w * genuine
+  wi <- w * (!genuine)
+
+  ng <- sum(wg)
+  ni <- sum(wi)
+
+  # Weighted AUC:
+  # P(score_genuine > score_impostor)
+  # + 0.5 * P(tie)
+
+  if (!has_ties) {
+
+    auc <- sum(
+      wg * cumsum(wi)
+    ) / (ng * ni)
+
+  } else {
+
+    group_g <- as.vector(
+      rowsum(wg, score_groups, reorder = FALSE)
+    )
+
+    group_i <- as.vector(
+      rowsum(wi, score_groups, reorder = FALSE)
+    )
+
+    impostors_below <- c(
+      0,
+      head(cumsum(group_i), -1)
+    )
+
+    auc <- sum(
+      group_g *
+        (impostors_below + 0.5 * group_i)
+    ) / (ng * ni)
+  }
+
+  far <- sum(
+    wi * accepted
+  ) / ni
+
+  frr <- sum(
+    wg * (!accepted)
+  ) / ng
+
+  c(AUC = auc, FAR = far, FRR = frr)
+}
+
+# ------------------------------------------------------------
+# 3. Original held-out point estimates
+# ------------------------------------------------------------
+
+original <- weighted_metrics(
+  rep(1L, K)
+)
+
+cat("\nOriginal week-8 performance:\n")
+print(round(original, 4))
+
+# ------------------------------------------------------------
+# 4. Participant-level bootstrap
+# ------------------------------------------------------------
+
+boot_results <- t(
+  replicate(B, {
+
+    # Sample K participants with replacement
+    sampled <- sample.int(
+      K, size = K, replace = TRUE
+    )
+
+    # Number of times each participant is selected
+    counts <- tabulate(
+      sampled, nbins = K
+    )
+
+    # Preserve all observations and identity
+    # comparisons for each selected participant
+    weighted_metrics(counts)
+  })
+)
+
+boot_results <- as.data.frame(boot_results)
+
+# ------------------------------------------------------------
+# 5. Bootstrap uncertainty intervals
+# ------------------------------------------------------------
+
+metrics <- c("AUC", "FAR", "FRR")
+
+bootstrap_summary <- bind_rows(
+  lapply(metrics, function(metric) {
+
+    x <- boot_results[[metric]]
+
+    data.frame(
+      Metric = metric,
+      Estimate = unname(original[metric]),
+      Bootstrap_SE = sd(x),
+      CI_lower = unname(quantile(x, 0.025)),
+      CI_upper = unname(quantile(x, 0.975))
+    )
+  })
+)
+
+knitr::kable(
+  bootstrap_summary,
+  digits = 4,
+  caption = paste(
+    "Week-8 cluster bootstrap:",
+    "95% percentile confidence intervals"
+  )
+)
+
+# ------------------------------------------------------------
+# 6. Visualize bootstrap distributions
+# ------------------------------------------------------------
+
+boot_long <- boot_results %>%
+  tidyr::pivot_longer(
+    cols = everything(),
+    names_to = "Metric",
+    values_to = "Value"
+  )
+
+point_estimates <- data.frame(
+  Metric = names(original),
+  Estimate = as.numeric(original)
+)
+
+ggplot(boot_long, aes(x = Value)) +
+  geom_histogram(
+    bins = 35,
+    color = "white"
+  ) +
+  geom_vline(
+    data = point_estimates,
+    aes(xintercept = Estimate),
+    color = "red",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ Metric,
+    scales = "free",
+    ncol = 1
+  ) +
+  labs(
+    title = "Week-8 authentication uncertainty",
+    subtitle = paste(
+      B, "participant-level bootstrap replicates"
+    ),
+    x = "Metric value",
+    y = "Bootstrap frequency"
+  ) +
+  theme_minimal()
+
+# ------------------------------------------------------------
+# 7. Save results
+# ------------------------------------------------------------
+
+write.csv(
+  bootstrap_summary,
+  file.path(auth_dir, "test_cluster_bootstrap_summary.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  boot_results,
+  file.path(auth_dir, "test_cluster_bootstrap_draws.rds")
+)
+
+```
+
+The resulting 95% percentile bootstrap confidence intervals were 0.9218–0.9560 for AUC, 12.09%–14.47% for FAR, and 6.93%–15.67% for FRR. These results indicate relatively stable identity discrimination, although false rejection rates exhibit greater uncertainty across participants.
+
+## Does transition 4 (HDMM model) matter?
+
+```{r}
+
+# ============================================================
+# ABLATION EXPERIMENT
+# MODEL 3 ALONE vs HYBRID MODEL 3 + DMM
+# ============================================================
+#
+# Model 3 alone:
+#   log_pp_1, log_pp_2, log_pp_3, log_pp_5
+#
+# Hybrid:
+#   Model 3 plus DMM for log_pp_4
+#
+# No additional MCMC fitting.
+# Both models are evaluated on identical attempts.
+# ============================================================
+
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+# ------------------------------------------------------------
+# 1. Recover existing data and posterior predictions
+# ------------------------------------------------------------
+
+if (!exists("val")) {
+  val <- readRDS(
+    file.path(auth_dir, "validation_attempts.rds")
+  )
+}
+
+if (!exists("test")) {
+  test <- df %>%
+    filter(week == 8) %>%
+    mutate(
+      participant_id = as.character(participant_id)
+    ) %>%
+    filter(
+      if_all(
+        all_of(paste0("log_pp_", 1:5)),
+        ~ is.finite(.x) &
+          .x >= log(20) &
+          .x <= log(1000)
+      )
+    ) %>%
+    mutate(attempt_id = row_number())
+}
+
+if (!exists("validation_scores")) {
+  validation_scores <- readRDS(
+    file.path(auth_dir, "validation_scores.rds")
+  )
+}
+
+if (!exists("test_scores")) {
+  test_scores <- readRDS(
+    file.path(auth_dir, "test_scores.rds")
+  )
+}
+
+enrolled_ids <- as.character(participant_levels)
+I <- length(enrolled_ids)
+
+transitions_m3 <- c(
+  "log_pp_1",
+  "log_pp_2",
+  "log_pp_3",
+  "log_pp_5"
+)
+
+stopifnot(
+  I == 85,
+  nrow(val) == 259,
+  nrow(test) == 272
+)
+
+# Reuse posterior predictions from the original experiment.
+# If they are not in memory, extract them from the
+# EXISTING fitted Model 3 (no refitting).
+
+if (!exists("mu_m3") || !exists("sigma_m3")) {
+
+  stopifnot(exists("fit_auth_m3"))
+
+  set.seed(20261208)
+
+  prediction_grid <- data.frame(
+    participant_id = factor(
+      rep(enrolled_ids, times = 4),
+      levels = enrolled_ids
+    ),
+    transition = factor(
+      rep(transitions_m3, each = I),
+      levels = transitions_m3
+    )
+  )
+
+  total_draws <- nrow(as.matrix(fit_auth_m3))
+
+  selected_draws <- sort(sample.int(
+    total_draws,
+    min(1000L, total_draws)
+  ))
+
+  mu_m3 <- brms::posterior_linpred(
+    fit_auth_m3,
+    newdata = prediction_grid,
+    dpar = "mu",
+    transform = TRUE,
+    re_formula = NULL,
+    draw_ids = selected_draws
+  )
+
+  sigma_m3 <- brms::posterior_linpred(
+    fit_auth_m3,
+    newdata = prediction_grid,
+    dpar = "sigma",
+    transform = TRUE,
+    re_formula = NULL,
+    draw_ids = selected_draws
+  )
+}
+
+stopifnot(
+  identical(dim(mu_m3), dim(sigma_m3)),
+  ncol(mu_m3) == I * 4,
+  all(sigma_m3 > 0)
+)
+
+# ------------------------------------------------------------
+# 2. Numerical utilities
+# ------------------------------------------------------------
+
+log_mean_exp_cols <- function(x) {
+  m <- apply(x, 2, max)
+  m + log(colMeans(exp(sweep(x, 2, m, "-"))))
+}
+
+log_sum_exp <- function(x) {
+  m <- max(x)
+  m + log(sum(exp(x - m)))
+}
+
+# ------------------------------------------------------------
+# 3. Score each attempt using Model 3 alone
+# ------------------------------------------------------------
+
+score_m3_only <- function(attempts) {
+
+  A <- nrow(attempts)
+  S <- nrow(mu_m3)
+
+  y <- as.matrix(
+    attempts[, transitions_m3, drop = FALSE]
+  )
+
+  # Posterior predictive log-density of each attempt
+  # under each claimed participant
+  logp <- matrix(NA_real_, A, I)
+
+  for (i in seq_len(I)) {
+
+    joint_loglik <- matrix(0, S, A)
+
+    for (k in seq_along(transitions_m3)) {
+
+      col_idx <- (k - 1L) * I + i
+
+      ll_k <- matrix(
+        dnorm(
+          rep(y[, k], each = S),
+          mean = mu_m3[, col_idx],
+          sd = sigma_m3[, col_idx],
+          log = TRUE
+        ),
+        nrow = S,
+        ncol = A
+      )
+
+      joint_loglik <- joint_loglik + ll_k
+    }
+
+    # Average JOINT likelihood over posterior draws
+    logp[, i] <- log_mean_exp_cols(joint_loglik)
+  }
+
+  # Impostor background:
+  # Equal mixture over the other 84 participants
+  llr <- matrix(NA_real_, A, I)
+
+  for (i in seq_len(I)) {
+
+    log_background <- apply(
+      logp[, -i, drop = FALSE],
+      1,
+      log_sum_exp
+    ) - log(I - 1)
+
+    llr[, i] <- logp[, i] - log_background
+  }
+
+  result <- data.frame(
+    attempt_id = rep(attempts$attempt_id, times = I),
+    true_id = rep(
+      as.character(attempts$participant_id),
+      times = I
+    ),
+    claimed_id = rep(enrolled_ids, each = A),
+    score = as.vector(llr)
+  )
+
+  result$is_genuine <-
+    result$true_id == result$claimed_id
+
+  stopifnot(
+    nrow(result) == A * I,
+    sum(result$is_genuine) == A,
+    all(is.finite(result$score))
+  )
+
+  result
+}
+
+# ------------------------------------------------------------
+# 4. Score week 7 and week 8 using Model 3 alone
+# ------------------------------------------------------------
+
+m3_val_scores <- score_m3_only(val)
+m3_test_scores <- score_m3_only(test)
+
+saveRDS(
+  m3_val_scores,
+  file.path(auth_dir, "validation_scores_m3_only.rds")
+)
+
+saveRDS(
+  m3_test_scores,
+  file.path(auth_dir, "test_scores_m3_only.rds")
+)
+
+# ------------------------------------------------------------
+# 5. Performance functions
+# ------------------------------------------------------------
+
+calculate_auc <- function(x) {
+
+  ng <- sum(x$is_genuine)
+  ni <- sum(!x$is_genuine)
+
+  ranks <- rank(x$score, ties.method = "average")
+
+  (
+    sum(ranks[x$is_genuine]) -
+      ng * (ng + 1) / 2
+  ) / (ng * ni)
+}
+
+make_roc <- function(x) {
+
+  x <- x[order(x$score, decreasing = TRUE), ]
+
+  ng <- sum(x$is_genuine)
+  ni <- sum(!x$is_genuine)
+
+  tp <- cumsum(x$is_genuine)
+  fp <- cumsum(!x$is_genuine)
+
+  keep <- !duplicated(
+    x$score, fromLast = TRUE
+  )
+
+  data.frame(
+    threshold = c(Inf, x$score[keep]),
+    TPR = c(0, tp[keep] / ng),
+    FAR = c(0, fp[keep] / ni),
+    FRR = c(1, 1 - tp[keep] / ng)
+  )
+}
+
+get_eer_threshold <- function(x) {
+
+  roc <- make_roc(x)
+
+  idx <- which.min(
+    abs(roc$FAR - roc$FRR)
+  )
+
+  c(
+    threshold = roc$threshold[idx],
+    EER = mean(c(roc$FAR[idx], roc$FRR[idx]))
+  )
+}
+
+get_rates <- function(x, threshold) {
+
+  c(
+    FAR = mean(
+      x$score[!x$is_genuine] >= threshold
+    ),
+    FRR = mean(
+      x$score[x$is_genuine] < threshold
+    )
+  )
+}
+
+# ------------------------------------------------------------
+# 6. Choose thresholds on WEEK 7 ONLY
+# ------------------------------------------------------------
+
+m3_selection <- get_eer_threshold(m3_val_scores)
+
+hybrid_selection <- get_eer_threshold(validation_scores)
+
+m3_threshold <- unname(m3_selection["threshold"])
+hybrid_threshold <- unname(hybrid_selection["threshold"])
+
+# Verify original hybrid threshold
+stopifnot(
+  isTRUE(all.equal(
+    hybrid_threshold,
+    -0.02294425,
+    tolerance = 1e-5
+  ))
+)
+
+# ------------------------------------------------------------
+# 7. Held-out evaluation on WEEK 8
+# ------------------------------------------------------------
+
+summarize_model <- function(
+    name, val_scores, test_scores, selection
+) {
+
+  threshold <- unname(selection["threshold"])
+
+  val_rates <- get_rates(val_scores, threshold)
+  test_rates <- get_rates(test_scores, threshold)
+
+  test_selection <- get_eer_threshold(test_scores)
+
+  data.frame(
+    Model = name,
+
+    Validation_AUC = calculate_auc(val_scores),
+    Test_AUC = calculate_auc(test_scores),
+
+    Validation_EER = unname(selection["EER"]),
+    Test_EER = unname(test_selection["EER"]),
+
+    Threshold = threshold,
+
+    Validation_FAR = unname(val_rates["FAR"]),
+    Validation_FRR = unname(val_rates["FRR"]),
+
+    Test_FAR = unname(test_rates["FAR"]),
+    Test_FRR = unname(test_rates["FRR"])
+  )
+}
+
+comparison <- bind_rows(
+
+  summarize_model(
+    "Model 3 only",
+    m3_val_scores,
+    m3_test_scores,
+    m3_selection
+  ),
+
+  summarize_model(
+    "Hybrid (Model 3 + DMM)",
+    validation_scores,
+    test_scores,
+    hybrid_selection
+  )
+)
+
+print(knitr::kable(
+  comparison,
+  digits = 4,
+  caption = "Model 3 versus hybrid authentication"
+))
+
+# Primary effect of adding the DMM
+delta_auc <- comparison$Test_AUC[2] -
+  comparison$Test_AUC[1]
+
+cat(
+  "\nHeld-out AUC improvement from DMM:",
+  round(delta_auc, 4),
+  "\n"
+)
+
+# ------------------------------------------------------------
+# 8. Plot held-out ROC curves
+# ------------------------------------------------------------
+
+roc_comparison <- bind_rows(
+
+  mutate(
+    make_roc(m3_test_scores),
+    Model = "Model 3 only"
+  ),
+
+  mutate(
+    make_roc(test_scores),
+    Model = "Hybrid (Model 3 + DMM)"
+  )
+)
+
+ggplot(
+  roc_comparison,
+  aes(x = FAR, y = TPR, color = Model)
+) +
+  geom_line(linewidth = 0.9) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Week-8 authentication: Does the DMM help?",
+    subtitle = "Both models evaluated on identical attempts",
+    x = "False acceptance rate",
+    y = "True acceptance rate"
+  ) +
+  theme_minimal()
+
+# ------------------------------------------------------------
+# 9. Paired participant-level bootstrap
+#    for the AUC improvement
+# ------------------------------------------------------------
+
+# We use the same bootstrap participant samples
+# for both models, preserving the paired comparison.
+
+order_claims <- function(x) {
+  x[order(x$attempt_id, x$claimed_id), ]
+}
+
+m3_ordered <- order_claims(m3_test_scores)
+hybrid_ordered <- order_claims(test_scores)
+
+stopifnot(
+  identical(
+    m3_ordered$attempt_id,
+    hybrid_ordered$attempt_id
+  ),
+  identical(
+    m3_ordered$claimed_id,
+    hybrid_ordered$claimed_id
+  ),
+  identical(
+    m3_ordered$true_id,
+    hybrid_ordered$true_id
+  )
+)
+
+# Efficient weighted AUC
+weighted_auc <- function(scores, genuine, weights) {
+
+  ord <- order(scores)
+
+  s <- scores[ord]
+  g <- genuine[ord]
+  w <- weights[ord]
+
+  wg <- w * g
+  wi <- w * (!g)
+
+  # Group tied scores correctly
+  group <- cumsum(c(TRUE, diff(s) != 0))
+
+  group_g <- as.vector(
+    rowsum(wg, group, reorder = FALSE)
+  )
+
+  group_i <- as.vector(
+    rowsum(wi, group, reorder = FALSE)
+  )
+
+  impostors_below <- cumsum(group_i) - group_i
+
+  sum(
+    group_g * (impostors_below + 0.5 * group_i)
+  ) / (sum(wg) * sum(wi))
+}
+
+participant_ids <- sort(unique(
+  as.character(m3_ordered$true_id)
+))
+
+cluster_index <- match(
+  as.character(m3_ordered$true_id),
+  participant_ids
+)
+
+K <- length(participant_ids)
+
+set.seed(20261208)
+
+B <- 1000L
+
+boot_delta_auc <- replicate(B, {
+
+  sampled <- sample.int(
+    K, size = K, replace = TRUE
+  )
+
+  counts <- tabulate(
+    sampled, nbins = K
+  )
+
+  w <- counts[cluster_index]
+
+  auc_m3 <- weighted_auc(
+    m3_ordered$score,
+    m3_ordered$is_genuine,
+    w
+  )
+
+  auc_hybrid <- weighted_auc(
+    hybrid_ordered$score,
+    hybrid_ordered$is_genuine,
+    w
+  )
+
+  auc_hybrid - auc_m3
+})
+
+delta_ci <- quantile(
+  boot_delta_auc,
+  probs = c(0.025, 0.975)
+)
+
+cat("\n========================================\n")
+cat("INCREMENTAL CONTRIBUTION OF DMM\n")
+cat("========================================\n")
+
+cat(
+  "Test delta AUC:",
+  round(delta_auc, 4), "\n"
+)
+
+cat(
+  "95% bootstrap CI:",
+  round(delta_ci[1], 4), "to",
+  round(delta_ci[2], 4), "\n"
+)
+
+# Visualize AUC differences
+ggplot(
+  data.frame(delta_auc = boot_delta_auc),
+  aes(x = delta_auc)
+) +
+  geom_histogram(
+    bins = 35,
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = delta_auc,
+    color = "red",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Incremental effect of the DMM",
+    subtitle = "Paired participant-cluster bootstrap",
+    x = "Hybrid AUC minus Model 3 AUC",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+
+# ------------------------------------------------------------
+# 10. Save results
+# ------------------------------------------------------------
+
+write.csv(
+  comparison,
+  file.path(auth_dir, "m3_vs_hybrid_comparison.csv"),
+  row.names = FALSE
+)
+
+saveRDS(
+  boot_delta_auc,
+  file.path(auth_dir, "m3_vs_hybrid_auc_bootstrap.rds")
+)
+
+cat("\nExperiment complete.\n")
+
+```
+
+Indeed, transition 4 does help out the authentication by substantially reducing the false positive rates in both the validation and testing stage.
+
+Notably, we examined the difference in ROC-AUC (\(\Delta\mathrm{AUC}\)) between the hybrid model and Model 3 alone using a paired participant-level cluster bootstrap with 1,000 replicates. The estimated improvement was 0.0352, with a 95% bootstrap confidence interval of [0.0229, 0.0476]. Since the entire interval lies above zero, the results provide evidence that including the DMM-modeled `i → o` transition improves authentication discrimination. 
+
+# Ben's Bayesian validation experiment
+
+## Keystroke authentication: Proposed Bayesian validation experiment
+
+**Motivation:** Following the discussion with Ben, we consider replacing the threshold-focused 6/1/1 authentication experiment with a more direct evaluation of the Bayesian model's ability to identify participants from their keystroke timings.
+
+### Proposed procedure
+
+1. **Hold out an observation (or an entire password attempt?).** Randomly select a real keystroke interval \(y\) from participant \(i\), excluding that observation from model fitting.
+
+2. **Calculate posterior predictive densities.** Fit the hierarchical model using the remaining observations. Evaluate the held-out interval under participant \(i\)'s posterior predictive distribution, \(p(y\mid I=i,D_{\mathrm{train}})\), and under those of other participants.
+
+3. **Apply Bayes' rule.** Convert predictive densities into posterior identity probabilities using explicitly specified prior probabilities:
+
+   \[
+   P(I=i\mid y,D_{\mathrm{train}})
+   =
+   \frac{p(y\mid I=i,D_{\mathrm{train}})P(I=i)}
+   {\sum_j p(y\mid I=j,D_{\mathrm{train}})P(I=j)}.
+   \]
+
+   Alternatively, formulate a binary genuine-versus-impostor comparison with an appropriate background distribution.
+
+4. **Repeat and evaluate.** Repeat the holdout procedure across participants and intervals. 
+
+
+### Prior Specifications
+
+We assume a uniform prior over the 85 enrolled participants:
+
+$$
+P(I=i)=\frac{1}{85}, \qquad i=1,\ldots,85.
+$$
+
+This represents equal prior plausibility for each participant before observing the held-out keystroke timing. Applying Bayes' rule, the identity prior cancels from the numerator and denominator:
+
+$$
+P(I=i\mid y,D_{\mathrm{train}})
+=
+\frac{p(y\mid I=i,D_{\mathrm{train}})}
+{\sum_{j=1}^{85}p(y\mid I=j,D_{\mathrm{train}})}.
+$$
+
+
+
+
+
+
+## Bayesian validation on the key to key level.
+
+```{r}
+
+# ============================================================
+# BAYESIAN IDENTITY EXPERIMENT
+# Single held-out keystroke interval: i -> o
+#
+# Training: weeks 1-6 (existing DMM fit)
+# Evaluation: weeks 7 and 8
+#
+# No refitting, no threshold selection.
+# ============================================================
+
+library(dplyr)
+library(rstan)
+library(ggplot2)
+library(knitr)
+
+set.seed(20261208)
+
+# ------------------------------------------------------------
+# 1. Recover the enrolled participants and posterior draws
+# ------------------------------------------------------------
+
+stopifnot(
+  exists("fit_auth_dmm"),
+  exists("df"),
+  exists("participant_levels")
+)
+
+ids <- as.character(participant_levels)
+I <- length(ids)
+
+stopifnot(I == 85L)
+
+post <- rstan::extract(
+  fit_auth_dmm,
+  pars = c("theta_rep", "sigma_i"),
+  permuted = TRUE
+)
+
+stopifnot(
+  !is.null(post$theta_rep),
+  !is.null(post$sigma_i),
+  is.matrix(post$theta_rep),
+  is.matrix(post$sigma_i),
+  identical(dim(post$theta_rep), dim(post$sigma_i)),
+  ncol(post$theta_rep) == I
+)
+
+# Use the same posterior draw indices for theta and sigma
+S <- min(2000L, nrow(post$theta_rep))
+
+draw_ids <- sort(sample.int(
+  nrow(post$theta_rep), S
+))
+
+theta <- post$theta_rep[
+  draw_ids, , drop = FALSE
+]
+
+sigma <- post$sigma_i[
+  draw_ids, , drop = FALSE
+]
+
+stopifnot(
+  all(is.finite(theta)),
+  all(is.finite(sigma)),
+  all(sigma > 0)
+)
+
+cat("Posterior draws:", S, "\n")
+cat("Candidate identities:", I, "\n")
+
+# ------------------------------------------------------------
+# 2. Prepare genuinely held-out intervals
+# ------------------------------------------------------------
+
+make_holdout <- function(week_number) {
+
+  x <- df %>%
+    filter(week == week_number) %>%
+    mutate(
+      participant_id = as.character(participant_id)
+    ) %>%
+    filter(
+      is.finite(log_pp_4),
+      log_pp_4 >= log(20),
+      log_pp_4 <= log(1000)
+    ) %>%
+    mutate(obs_id = row_number())
+
+  stopifnot(
+    nrow(x) > 0,
+    all(x$participant_id %in% ids)
+  )
+
+  x
+}
+
+week7 <- make_holdout(7)
+week8 <- make_holdout(8)
+
+# Note: These samples can be larger than the original
+# 259 / 272 complete attempts, since this experiment
+# requires only transition 4 to be valid.
+
+# ------------------------------------------------------------
+# 3. Stable log-mean-exp for posterior integration
+# ------------------------------------------------------------
+
+col_log_mean_exp <- function(mat) {
+
+  m <- apply(mat, 2, max)
+
+  m + log(
+    colMeans(exp(sweep(mat, 2, m, "-")))
+  )
+}
+
+# ------------------------------------------------------------
+# 4. Posterior identity probabilities
+# ------------------------------------------------------------
+
+identify_intervals <- function(x) {
+
+  A <- nrow(x)
+  y <- x$log_pp_4
+
+  # Rows: held-out intervals
+  # Columns: enrolled identities
+
+  log_density <- matrix(
+    NA_real_,
+    nrow = A,
+    ncol = I,
+    dimnames = list(NULL, ids)
+  )
+
+  # For each candidate identity j:
+  #
+  # p(y | I=j, D_train)
+  # = posterior average of the Gaussian likelihood
+
+  for (j in seq_len(I)) {
+
+    draw_lik <- matrix(
+      dnorm(
+        rep(y, each = S),
+        mean = theta[, j],
+        sd = sigma[, j],
+        log = TRUE
+      ),
+      nrow = S,
+      ncol = A
+    )
+
+    log_density[, j] <- col_log_mean_exp(draw_lik)
+  }
+
+  stopifnot(all(is.finite(log_density)))
+
+  # ----------------------------------------------------------
+  # Bayes' rule with uniform identity prior
+  # ----------------------------------------------------------
+
+  # Equal priors cancel in the normalization.
+  # Use log-sum-exp to prevent numerical underflow.
+
+  row_max <- apply(log_density, 1, max)
+
+  scaled <- exp(
+    sweep(log_density, 1, row_max, "-")
+  )
+
+  log_denominator <- row_max +
+    log(rowSums(scaled))
+
+  log_posterior <- sweep(
+    log_density,
+    1,
+    log_denominator,
+    "-"
+  )
+
+  probabilities <- exp(log_posterior)
+
+  stopifnot(
+    all(abs(rowSums(probabilities) - 1) < 1e-8)
+  )
+
+  # ----------------------------------------------------------
+  # Evaluate identification
+  # ----------------------------------------------------------
+
+  true_index <- match(
+    x$participant_id,
+    ids
+  )
+
+  predicted_index <- max.col(
+    probabilities,
+    ties.method = "first"
+  )
+
+  true_log_prob <- log_posterior[
+    cbind(seq_len(A), true_index)
+  ]
+
+  true_prob <- exp(true_log_prob)
+
+  # Ranking of the true participant in each observation
+  true_rank <- vapply(
+    seq_len(A),
+    function(a) {
+      rank(
+        -log_density[a, ],
+        ties.method = "min"
+      )[true_index[a]]
+    },
+    numeric(1)
+  )
+
+  # Multiclass Brier score:
+  # sum_j (p_j - 1{j = true identity})^2
+  brier <- rowSums(probabilities^2) -
+    2 * true_prob + 1
+
+  result <- data.frame(
+    obs_id = x$obs_id,
+    week = x$week,
+    true_id = x$participant_id,
+    observed_log_pp = y,
+    observed_ms = exp(y),
+
+    predicted_id = ids[predicted_index],
+    p_true = true_prob,
+    max_probability = apply(probabilities, 1, max),
+
+    true_rank = true_rank,
+    correct_top1 = predicted_index == true_index,
+    correct_top5 = true_rank <= 5,
+
+    log_loss = -true_log_prob,
+    brier = brier
+  )
+
+  list(
+    summary = result,
+    probabilities = probabilities
+  )
+}
+
+# ------------------------------------------------------------
+# 5. Evaluate ALL held-out intervals
+# ------------------------------------------------------------
+
+res7 <- identify_intervals(week7)
+res8 <- identify_intervals(week8)
+
+# ------------------------------------------------------------
+# 6. Also randomly select ONE interval per participant
+# ------------------------------------------------------------
+
+# This most closely resembles Ben's proposed experiment.
+# We sample from the held-out observations, so there is
+# no training-data leakage.
+
+one7 <- res7$summary %>%
+  group_by(true_id) %>%
+  slice_sample(n = 1) %>%
+  ungroup()
+
+one8 <- res8$summary %>%
+  group_by(true_id) %>%
+  slice_sample(n = 1) %>%
+  ungroup()
+
+# ------------------------------------------------------------
+# 7. Summarize identification performance
+# ------------------------------------------------------------
+
+evaluate_identity <- function(x) {
+
+  data.frame(
+    Intervals = nrow(x),
+    Participants = length(unique(x$true_id)),
+    Top1_accuracy = mean(x$correct_top1),
+    Top5_accuracy = mean(x$correct_top5),
+    Mean_true_probability = mean(x$p_true),
+    Mean_log_loss = mean(x$log_loss),
+    Mean_Brier = mean(x$brier)
+  )
+}
+
+results <- bind_rows(
+  cbind(
+    Sample = "Week 7: all",
+    evaluate_identity(res7$summary)
+  ),
+  cbind(
+    Sample = "Week 8: all",
+    evaluate_identity(res8$summary)
+  ),
+  cbind(
+    Sample = "Week 7: one per participant",
+    evaluate_identity(one7)
+  ),
+  cbind(
+    Sample = "Week 8: one per participant",
+    evaluate_identity(one8)
+  )
+)
+
+knitr::kable(
+  results,
+  digits = 4,
+  caption = "Bayesian identification from one keystroke interval"
+)
+
+# ------------------------------------------------------------
+# 8. Chance-level reference under a uniform identity prior
+# ------------------------------------------------------------
+
+cat("\nUNIFORM 85-IDENTITY REFERENCE\n")
+
+cat(
+  "Top-1 chance accuracy:", round(1 / I, 4), "\n",
+  "Top-5 chance accuracy:", round(5 / I, 4), "\n",
+  "Log loss:", round(log(I), 4), "\n",
+  "Multiclass Brier:", round(1 - 1 / I, 4), "\n"
+)
+
+# ------------------------------------------------------------
+# 9. Inspect one randomly selected held-out observation
+# ------------------------------------------------------------
+
+example <- sample.int(
+  nrow(res8$summary), 1
+)
+
+observed <- res8$summary[example, ]
+
+prob <- res8$probabilities[example, ]
+
+ranking <- data.frame(
+  Identity = ids,
+  Probability = as.numeric(prob)
+) %>%
+  arrange(desc(Probability))
+
+cat("\nRANDOM WEEK-8 OBSERVATION\n")
+
+cat("Actual identity:", observed$true_id, "\n")
+cat("Observed interval (ms):", observed$observed_ms, "\n")
+cat("True identity rank:", observed$true_rank, "\n")
+cat("Posterior P(true identity):", observed$p_true, "\n")
+
+print(head(ranking, 10))
+
+# Show the ten most probable identities and the true one
+display_ids <- union(
+  head(ranking$Identity, 10),
+  observed$true_id
+)
+
+plot_data <- ranking %>%
+  filter(Identity %in% display_ids) %>%
+  mutate(
+    Is_true = Identity == observed$true_id
+  )
+
+ggplot(
+  plot_data,
+  aes(
+    x = reorder(Identity, Probability),
+    y = Probability,
+    fill = Is_true
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(
+    values = c("FALSE" = "grey65", "TRUE" = "tomato")
+  ) +
+  labs(
+    title = "Bayesian identification from one interval",
+    subtitle = paste(
+      "Actual identity:", observed$true_id,
+      "| True identity rank:", observed$true_rank
+    ),
+    x = "Candidate identity",
+    y = "Posterior identity probability",
+    fill = "True identity"
+  ) +
+  theme_minimal()
+
+# ------------------------------------------------------------
+# 10. Save results
+# ------------------------------------------------------------
+
+saveRDS(
+  res7,
+  file.path(auth_dir, "bayesian_identity_week7.rds")
+)
+
+saveRDS(
+  res8,
+  file.path(auth_dir, "bayesian_identity_week8.rds")
+)
+
+write.csv(
+  results,
+  file.path(auth_dir, "bayesian_identity_summary.csv"),
+  row.names = FALSE
+)
+
+cat("\nBayesian identity experiment complete.\n")
+
+```
+
+## Bayesian validation on the level of an entire password
+
+```{r}
+
+# ============================================================
+# BAYESIAN IDENTITY EXPERIMENT
+# ONE INTERVAL vs COMPLETE PASSWORD ATTEMPT
+#
+# Training: weeks 1-6 (existing Bayesian fits)
+# Validation/evaluation: weeks 7 and 8
+#
+# 85 known identities, uniform identity prior.
+# No refitting and no authentication thresholds.
+# ============================================================
+
+library(dplyr)
+library(tidyr)
+library(rstan)
+library(ggplot2)
+library(knitr)
+
+set.seed(20261208)
+
+ids <- as.character(participant_levels)
+I <- length(ids)
+
+stopifnot(I == 85L)
+
+# ------------------------------------------------------------
+# 1. Recover original held-out attempts and likelihoods
+# ------------------------------------------------------------
+
+if (!exists("val")) {
+  val <- readRDS(
+    file.path(auth_dir, "validation_attempts.rds")
+  )
+}
+
+if (!exists("test")) {
+  test <- df %>%
+    filter(week == 8) %>%
+    mutate(
+      participant_id = as.character(participant_id)
+    ) %>%
+    filter(
+      if_all(
+        all_of(paste0("log_pp_", 1:5)),
+        ~ is.finite(.x) &
+          .x >= log(20) &
+          .x <= log(1000)
+      )
+    ) %>%
+    mutate(attempt_id = row_number())
+}
+
+if (!exists("validation_scores")) {
+  validation_scores <- readRDS(
+    file.path(auth_dir, "validation_scores.rds")
+  )
+}
+
+if (!exists("test_scores")) {
+  test_scores <- readRDS(
+    file.path(auth_dir, "test_scores.rds")
+  )
+}
+
+# Essential: use predictive log-densities, not
+# the old genuine/impostor log-likelihood ratios.
+stopifnot(
+  "log_p_claim" %in% names(validation_scores),
+  "log_p_claim" %in% names(test_scores),
+  nrow(val) == 259,
+  nrow(test) == 272
+)
+
+# ------------------------------------------------------------
+# 2. Numerically stable Bayesian normalization
+# ------------------------------------------------------------
+
+log_mean_exp_cols <- function(x) {
+  m <- apply(x, 2, max)
+  m + log(colMeans(exp(sweep(x, 2, m, "-"))))
+}
+
+normalize_log_densities <- function(logp) {
+
+  row_max <- apply(logp, 1, max)
+
+  log_denom <- row_max +
+    log(rowSums(
+      exp(sweep(logp, 1, row_max, "-"))
+    ))
+
+  log_post <- sweep(logp, 1, log_denom, "-")
+  p <- exp(log_post)
+
+  stopifnot(
+    all(is.finite(log_post)),
+    all(abs(rowSums(p) - 1) < 1e-8)
+  )
+
+  list(p = p, log_p = log_post)
+}
+
+# ------------------------------------------------------------
+# 3. Convert posterior densities into identity probabilities
+# ------------------------------------------------------------
+
+evaluate_identity <- function(logp, attempts, method) {
+
+  A <- nrow(attempts)
+
+  stopifnot(
+    nrow(logp) == A,
+    ncol(logp) == I,
+    all(is.finite(logp))
+  )
+
+  probs <- normalize_log_densities(logp)
+
+  p <- probs$p
+  log_post <- probs$log_p
+
+  true_id <- as.character(attempts$participant_id)
+  true_index <- match(true_id, ids)
+
+  stopifnot(!anyNA(true_index))
+
+  true_position <- cbind(
+    seq_len(A), true_index
+  )
+
+  p_true <- p[true_position]
+  log_p_true <- log_post[true_position]
+
+  predicted_index <- max.col(
+    p, ties.method = "first"
+  )
+
+  true_rank <- vapply(
+    seq_len(A),
+    function(a) {
+      rank(
+        -logp[a, ],
+        ties.method = "min"
+      )[true_index[a]]
+    },
+    numeric(1)
+  )
+
+  # Multiclass Brier: sum_j (p_j - truth_j)^2
+  brier <- rowSums(p^2) - 2 * p_true + 1
+
+  # Posterior entropy in nats
+  entropy <- -rowSums(
+    p * log(pmax(p, .Machine$double.xmin))
+  )
+
+  result <- data.frame(
+    attempt_id = attempts$attempt_id,
+    week = attempts$week,
+    true_id = true_id,
+    method = method,
+    predicted_id = ids[predicted_index],
+
+    p_true = p_true,
+    true_rank = true_rank,
+
+    top1 = predicted_index == true_index,
+    top5 = true_rank <= 5,
+
+    log_loss = -log_p_true,
+    brier = brier,
+    posterior_entropy = entropy
+  )
+
+  list(
+    summary = result,
+    probabilities = p,
+    log_probabilities = log_post
+  )
+}
+
+# ------------------------------------------------------------
+# 4. FULL ATTEMPT: reuse hybrid predictive densities
+# ------------------------------------------------------------
+
+full_attempt_logp <- function(claims, attempts) {
+
+  A <- nrow(attempts)
+
+  required <- c(
+    "attempt_id", "true_id",
+    "claimed_id", "log_p_claim"
+  )
+
+  stopifnot(all(required %in% names(claims)))
+
+  # Construct attempt-by-identity log-density matrix
+  logp <- matrix(
+    NA_real_,
+    nrow = A,
+    ncol = I,
+    dimnames = list(NULL, ids)
+  )
+
+  row_idx <- match(
+    claims$attempt_id,
+    attempts$attempt_id
+  )
+
+  col_idx <- match(
+    as.character(claims$claimed_id),
+    ids
+  )
+
+  stopifnot(
+    nrow(claims) == A * I,
+    !anyNA(row_idx),
+    !anyNA(col_idx),
+    !anyDuplicated(
+      paste(row_idx, col_idx, sep = "_")
+    ),
+    all(
+      as.character(claims$true_id) ==
+        as.character(attempts$participant_id[row_idx])
+    )
+  )
+
+  logp[cbind(row_idx, col_idx)] <-
+    claims$log_p_claim
+
+  stopifnot(all(is.finite(logp)))
+
+  logp
+}
+
+logp_full_7 <- full_attempt_logp(
+  validation_scores, val
+)
+
+logp_full_8 <- full_attempt_logp(
+  test_scores, test
+)
+
+full7 <- evaluate_identity(
+  logp_full_7,
+  val,
+  "Full attempt (5 intervals)"
+)
+
+full8 <- evaluate_identity(
+  logp_full_8,
+  test,
+  "Full attempt (5 intervals)"
+)
+
+# ------------------------------------------------------------
+# 5. SINGLE INTERVAL: use existing DMM
+#    Evaluate ON THE SAME complete attempts
+# ------------------------------------------------------------
+
+# Prefer the original extracted posterior draws
+# if they are still in the R session.
+
+if (
+  exists("theta_dmm") &&
+  exists("sigma_dmm")
+) {
+
+  theta <- theta_dmm
+  sig <- sigma_dmm
+
+} else {
+
+  stopifnot(exists("fit_auth_dmm"))
+
+  dmm_post <- rstan::extract(
+    fit_auth_dmm,
+    pars = c("theta_rep", "sigma_i"),
+    permuted = TRUE
+  )
+
+  S_keep <- min(2000L, nrow(dmm_post$theta_rep))
+
+  selected <- sort(sample.int(
+    nrow(dmm_post$theta_rep),
+    S_keep
+  ))
+
+  theta <- dmm_post$theta_rep[
+    selected, , drop = FALSE
+  ]
+
+  sig <- dmm_post$sigma_i[
+    selected, , drop = FALSE
+  ]
+}
+
+stopifnot(
+  identical(dim(theta), dim(sig)),
+  ncol(theta) == I,
+  all(sig > 0)
+)
+
+S <- nrow(theta)
+
+single_interval_logp <- function(attempts) {
+
+  A <- nrow(attempts)
+  y <- attempts$log_pp_4
+
+  logp <- matrix(
+    NA_real_,
+    nrow = A,
+    ncol = I,
+    dimnames = list(NULL, ids)
+  )
+
+  for (j in seq_len(I)) {
+
+    loglik <- matrix(
+      dnorm(
+        rep(y, each = S),
+        mean = theta[, j],
+        sd = sig[, j],
+        log = TRUE
+      ),
+      nrow = S,
+      ncol = A
+    )
+
+    logp[, j] <- log_mean_exp_cols(loglik)
+  }
+
+  logp
+}
+
+single7 <- evaluate_identity(
+  single_interval_logp(val),
+  val,
+  "Single interval (i-o)"
+)
+
+single8 <- evaluate_identity(
+  single_interval_logp(test),
+  test,
+  "Single interval (i-o)"
+)
+
+# ------------------------------------------------------------
+# 6. Compare identification performance
+# ------------------------------------------------------------
+
+summarize_identity <- function(result) {
+
+  x <- result$summary
+
+  data.frame(
+    Week = unique(x$week),
+    Method = unique(x$method),
+    Attempts = nrow(x),
+
+    Top1_accuracy = mean(x$top1),
+    Top5_accuracy = mean(x$top5),
+
+    Mean_true_probability = mean(x$p_true),
+    Mean_log_loss = mean(x$log_loss),
+    Mean_Brier = mean(x$brier),
+    Mean_posterior_entropy = mean(x$posterior_entropy)
+  )
+}
+
+results <- bind_rows(
+  summarize_identity(single7),
+  summarize_identity(full7),
+  summarize_identity(single8),
+  summarize_identity(full8)
+)
+
+print(knitr::kable(
+  results,
+  digits = 4,
+  caption = paste(
+    "Bayesian identification:",
+    "single interval versus complete password"
+  )
+))
+
+# ------------------------------------------------------------
+# 7. Uniform-prior reference
+# ------------------------------------------------------------
+
+cat("\nUniform 85-identity prior reference:\n")
+
+print(data.frame(
+  Top1_accuracy = 1 / I,
+  Top5_accuracy = 5 / I,
+  Mean_true_probability = 1 / I,
+  Mean_log_loss = log(I),
+  Mean_Brier = 1 - 1 / I,
+  Mean_posterior_entropy = log(I)
+))
+
+# ------------------------------------------------------------
+# 8. Inspect the same attempt under both methods
+# ------------------------------------------------------------
+
+set.seed(20261208)
+
+example <- sample.int(
+  nrow(test), 1
+)
+
+true_id <- as.character(
+  test$participant_id[example]
+)
+
+comparison_example <- data.frame(
+  Identity = ids,
+
+  Single_interval =
+    as.numeric(single8$probabilities[example, ]),
+
+  Full_attempt =
+    as.numeric(full8$probabilities[example, ])
+)
+
+cat("\nEXAMPLE COMPLETE PASSWORD ATTEMPT\n")
+
+cat("True identity:", true_id, "\n")
+
+cat(
+  "Observed intervals (ms):",
+  round(
+    exp(as.numeric(
+      test[example, paste0("log_pp_", 1:5)]
+    )),
+    2
+  ),
+  "\n"
+)
+
+cat(
+  "Single-interval true-identity probability:",
+  single8$summary$p_true[example], "\n"
+)
+
+cat(
+  "Full-attempt true-identity probability:",
+  full8$summary$p_true[example], "\n"
+)
+
+print(
+  comparison_example %>%
+    arrange(desc(Full_attempt)) %>%
+    head(10)
+)
+
+# Plot full-attempt posterior probabilities
+top_ids <- comparison_example %>%
+  arrange(desc(Full_attempt)) %>%
+  slice_head(n = 10) %>%
+  pull(Identity)
+
+top_ids <- union(top_ids, true_id)
+
+plot_data <- comparison_example %>%
+  filter(Identity %in% top_ids) %>%
+  mutate(Is_true = Identity == true_id)
+
+ggplot(
+  plot_data,
+  aes(
+    x = reorder(Identity, Full_attempt),
+    y = Full_attempt,
+    fill = Is_true
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(
+    values = c(
+      "FALSE" = "grey65",
+      "TRUE" = "tomato"
+    )
+  ) +
+  labs(
+    title = "Bayesian identification from one password",
+    subtitle = paste("Actual identity:", true_id),
+    x = "Candidate identity",
+    y = "Posterior identity probability",
+    fill = "True identity"
+  ) +
+  theme_minimal()
+
+# ------------------------------------------------------------
+# 9. Save results
+# ------------------------------------------------------------
+
+saveRDS(
+  list(single = single7, full = full7),
+  file.path(auth_dir, "identity_comparison_week7.rds")
+)
+
+saveRDS(
+  list(single = single8, full = full8),
+  file.path(auth_dir, "identity_comparison_week8.rds")
+)
+
+write.csv(
+  results,
+  file.path(auth_dir, "identity_comparison_summary.csv"),
+  row.names = FALSE
+)
+
+cat("\nFull-attempt identity experiment complete.\n")
+
+
+```

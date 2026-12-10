@@ -1,0 +1,16 @@
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.rds
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Generated output
+output/
+
+# System
+.DS_Store

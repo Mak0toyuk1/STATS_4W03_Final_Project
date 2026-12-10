@@ -1,0 +1,625 @@
+---
+title: "Hierarchical modelling of keystroke timing"
+subtitle: "Beta(1,1) variance allocation across two mean models and a proposed scale extension"
+author: "Tony"
+date: "2026-11-26"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+geometry: margin=0.85in
+fontsize: 10pt
+---
+
+# Research question and data
+
+We are exploring whether a hierarchical model can distinguish participants by their timing patterns when typing the fixed password `action`. The immediate goal is a model of observed log press-to-press (PP) intervals; authentication on **held-out attempts** is a subsequent evaluation, not a result established here.
+
+The analysis uses 2,385 reconstructed, exact-match attempts from 85 participants over eight weeks. Each attempt provides five positive PP intervals, giving 11,925 transition-level observations. The transitions are `a -> c`, `c -> t`, `t -> i`, `i -> o`, and `o -> n`. We work on the log-millisecond scale and treat `a -> c` as the reference transition. Restricting to reconstructed exact-match attempts and filtering invalid timings are analysis decisions that may affect generalizability.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 7.2, fig.height = 4.2,
+  out.width = "\\linewidth"
+)
+
+library(brms)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(bayesplot)
+library(posterior)
+library(knitr)
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+output_root <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output"
+
+data <- read.csv(input_path)
+long_data <- data %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition", values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(transition, levels = paste0("log_pp_", 1:5))
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_data$transition) == 5,
+  nlevels(long_data$participant_id) == 85,
+  !anyNA(long_data$log_pp)
+)
+```
+
+# Model 1: Random-intercept baseline
+
+Our starting point separates population transition effects, between-participant differences in overall typing speed, and residual variability:
+
+\[
+\begin{aligned}
+ y_{iak} &\sim \mathcal N(\mu_{ik},\sigma^2),\\
+ \mu_{ik} &= \alpha+\delta_k+b_i,\\
+ b_i &\sim \mathcal N(0,\tau_\mu^2),\qquad \delta_1=0.
+\end{aligned}
+\]
+
+Here $i$ indexes participants, $a$ attempts, and $k$ transitions. The population intercept $\alpha$ is the expected *log* interval for the reference transition, $\delta_k$ is the mean offset for transition $k$, $b_i$ is participant $i$'s partially pooled timing deviation, $\tau_\mu$ is the between-participant SD, and $\sigma$ is a common residual SD. Thus **only the mean is partially pooled** at this stage.
+
+We use $\alpha\sim\mathcal N(5.2,0.35^2)$ and $\delta_k\sim\mathcal N(0,0.35^2)$ for the mean parameters. Following our discussions of priors on scientifically meaningful derived quantities, **the selected baseline places a uniform $\operatorname{Beta}(1,1)$ prior on the between-participant variance share** rather than independent priors on the two SDs.
+
+## Prior design: total variability and its allocation
+
+Define
+
+\[
+S=\sqrt{\tau_\mu^2+\sigma^2},\qquad
+\rho=\frac{\tau_\mu^2}{\tau_\mu^2+\sigma^2}.
+\]
+
+We assign independent priors
+
+\[
+\boxed{\rho\sim\operatorname{Beta}(1,1),\qquad
+S\sim\operatorname{Rayleigh}(0.5)}
+\]
+
+and recover $\tau_\mu=S\sqrt{\rho}$ and $\sigma=S\sqrt{1-\rho}$. The uniform Beta prior avoids favouring either extreme or balanced allocations *on the $\rho$ scale*. The Rayleigh prior on $S$ matches the **entire** total-SD prior implied by our earlier independent $\operatorname{HalfNormal}(0,0.5)$ priors on $\tau_\mu$ and $\sigma$. Under those earlier priors, $\rho$ has an implied $\operatorname{Beta}(1/2,1/2)$ distribution, which concentrates more density toward zero and one. The present choice changes the allocation prior while holding the total-scale prior fixed.
+
+The Beta construction applies to the baseline's two-component decomposition. In Model 2 we explicitly extend it to the **transition-averaged participant variance share**; that is a different estimand from Model 1's $\rho$. Model 3 adds a hierarchical residual scale, so extending variance-allocation priors to that model remains an open design question.
+
+```{r baseline-fit}
+# Selected Model 1: uniform Beta(1,1) prior on between-person variance share.
+formula_base <- bf(
+  log_pp ~ 0 + Intercept + transition + (1 | participant_id)
+)
+
+# brms' internal positive SDs for this formula are sd_1[1] and sigma.
+# Independent half-normal(0,0.5) densities imply a Beta(1/2,1/2)
+# allocation prior and a Rayleigh(0.5) prior on total SD.
+# Correct only the allocation density, retaining total-scale prior.
+rho_expr <- paste0(
+  "(square(sd_1[1]) / ",
+  "(square(sd_1[1]) + square(sigma)))"
+)
+beta_correction <- paste0(
+  "target += beta_lpdf(", rho_expr, " | 1, 1) - ",
+  "beta_lpdf(", rho_expr, " | 0.5, 0.5);"
+)
+
+priors_base <- c(
+  set_prior("normal(5.2, 0.35)", class = "b", coef = "Intercept"),
+  set_prior("normal(0, 0.35)", class = "b"),
+  set_prior("normal(0, 0.5)", class = "sd", group = "participant_id"),
+  set_prior("normal(0, 0.5)", class = "sigma"),
+  set_prior(beta_correction, check = FALSE)
+)
+
+# Confirm the derived-quantity prior correction enters the Stan target.
+code_base <- stancode(
+  formula_base, data = long_data, family = gaussian(), prior = priors_base
+)
+stopifnot(
+  grepl("beta_lpdf", code_base, fixed = TRUE),
+  grepl("sd_1[1]", code_base, fixed = TRUE)
+)
+
+# This path matches the existing fitted Beta(1,1) cache.
+base_dir <- file.path(output_root, "beta_prior_fit")
+dir.create(base_dir, recursive = TRUE, showWarnings = FALSE)
+base_path <- file.path(base_dir, "baseline_beta_1_1_S_baseline_matched")
+
+fit <- brm(
+  formula_base, data = long_data, family = gaussian(),
+  prior = priors_base, chains = 4, cores = 4,
+  iter = 4000, warmup = 2000, seed = 20261126,
+  control = list(adapt_delta = 0.95, max_treedepth = 12),
+  file = base_path, file_refit = "on_change", refresh = 100
+)
+```
+
+## Baseline findings
+
+The selected Beta(1,1) fit estimates $\alpha\approx5.24$ (95% credible interval $[5.17,5.31]$), equivalent to a conditional median of roughly 189 ms for the reference transition when $b_i=0$. Relative to `a -> c`, estimated transition effects are approximately $+0.33$, $-0.38$, $-0.45$, and $-0.11$ log units.
+
+The between-participant SD is approximately $\tau_\mu=0.33$ and the residual SD is approximately $\sigma=0.48$. The posterior share
+
+\[
+\rho = \frac{\tau_\mu^2}{\tau_\mu^2+\sigma^2}
+\]
+
+has median **0.3118** and 95% credible interval **$[0.2520,0.3887]$**. Approximately 31% of the transition-adjusted variance is therefore attributed to between-participant differences under this baseline hierarchy, similar to our exploratory variance decomposition.
+
+```{r baseline-diagnostic-table}
+base_diag <- posterior::summarise_draws(
+  posterior::as_draws_array(fit),
+  "rhat", "ess_bulk", "ess_tail"
+)
+base_selected <- c(
+  "b_Intercept", "sd_participant_id__Intercept", "sigma",
+  "b_transitionlog_pp_2", "b_transitionlog_pp_3",
+  "b_transitionlog_pp_4", "b_transitionlog_pp_5"
+)
+base_diag %>%
+  filter(variable %in% base_selected) %>%
+  select(variable, rhat, ess_bulk, ess_tail) %>%
+  mutate(across(where(is.numeric), ~round(.x, 2))) %>%
+  kable(caption = "Selected diagnostics: longer baseline fit")
+```
+
+The selected four-chain Beta(1,1) fit (4,000 iterations per chain, 2,000 warmup) had no divergent transitions, but the intercept still mixed inefficiently ($\hat R\approx1.01$, bulk ESS $\approx160$). The participant-effect SD had bulk ESS $\approx313$, compared with roughly 3,000 for the transition coefficients. This limits the precision of Monte Carlo summaries for some population-level parameters and warrants further attention before definitive inference.
+
+## Why does the population intercept mix poorly?
+
+For the reference transition, participant $i$'s fitted location is $\alpha+b_i$. An increase in $\alpha$ can be offset by decreases in participant effects while leaving participant-specific fitted locations nearly unchanged. 
+
+```{r baseline-intercept-check}
+base_post <- posterior::as_draws_df(fit)
+base_post_df <- as.data.frame(base_post)
+re_cols <- grep(
+  "^r_participant_id\\[.*?,Intercept\\]$",
+  names(base_post_df), value = TRUE
+)
+stopifnot(length(re_cols) == nlevels(long_data$participant_id))
+mean_b <- rowMeans(base_post_df[, re_cols, drop = FALSE])
+intercept_mean_b_cor <- cor(base_post$b_Intercept, mean_b)
+base_post$sample_mean_location <- base_post$b_Intercept + mean_b
+
+loc_diag <- posterior::summarise_draws(
+  base_post, "rhat", "ess_bulk", "ess_tail"
+)
+loc_diag %>%
+  filter(variable %in% c("b_Intercept", "sample_mean_location")) %>%
+  kable(digits = 2,
+        caption = "Population intercept versus mean fitted participant location")
+```
+
+The posterior correlation between $\alpha$ and $\bar b$ is `r sprintf("%.3f", intercept_mean_b_cor)`. The combined location $\alpha+\bar b$ has bulk ESS `r round(loc_diag$ess_bulk[loc_diag$variable == "sample_mean_location"])`, compared with `r round(loc_diag$ess_bulk[loc_diag$variable == "b_Intercept"])` for $\alpha$. This pattern is consistent with posterior dependence between population and participant effects. 
+
+## Prior robustness relative to the initial specification
+
+Before selecting the uniform allocation prior, we fitted the same baseline using independent half-normal(0, 0.5) priors for $\tau_\mu$ and $\sigma$. Those priors imply $\rho\sim\operatorname{Beta}(1/2,1/2)$. The posterior median of $\rho$ was **0.3141** (95% credible interval $[0.2502,0.3900]$), compared with **0.3118** ($[0.2520,0.3887]$) under the chosen Beta(1,1) prior. This small difference (0.23 percentage points) suggests that the estimated allocation is relatively insensitive to these two priors. We therefore use **Beta(1,1) as the primary baseline specification** throughout the remainder of this report, rather than maintaining two baseline fitting pipelines.
+
+## Baseline predictive check
+
+The selected Beta(1,1) baseline posterior predictive density reproduces the broad timing scale but is too diffuse around several transition-specific peaks. The grouped view makes clear that the mismatch is not uniform: `t -> i` is comparatively well reproduced, whereas `c -> t`, `i -> o`, and `o -> n` show more noticeable discrepancies. This motivates a model that allows individual typing *patterns*, rather than only overall speed, to differ.
+
+```{r baseline-ppc, fig.cap="Baseline posterior predictive density by transition, on the millisecond scale."}
+set.seed(20261126)
+yrep_base <- posterior_predict(fit, ndraws = 40)
+p_base <- bayesplot::ppc_dens_overlay_grouped(
+  y = exp(long_data$log_pp),
+  yrep = exp(yrep_base),
+  group = long_data$transition
+)
+print(p_base +
+  coord_cartesian(xlim = c(0, 750)) +
+  labs(x = "Press-to-press interval (ms)", y = "Density"))
+```
+
+\newpage
+
+# Model 2: Participant-specific transition means
+
+To allow participants to differ not only in overall typing speed but also in their *relative transition profiles*, we extend the conditional mean:
+
+\[
+\begin{aligned}
+ y_{iak}&\sim\mathcal N(\mu_{ik},\sigma^2),\\
+ \mu_{ik}&=\alpha+\delta_k+b_i+u_{ik},\\
+ b_i&\sim\mathcal N(0,\tau_\mu^2),\\
+ u_{ik}&\sim\mathcal N(0,\tau_{u,k}^2),\quad k=2,\ldots,5,\qquad u_{i1}=0.
+\end{aligned}
+\]
+
+The term $u_{ik}$ is the key difference from model. It describes participant $i$'s departure from the *population effect* of transition $k$. We continue to assume uncorrelated participant-level random effects (`||` in `brms`), a common residual SD, and the same fixed-effect priors as in Model 1. **Model 2 partially pools the mean, not the residual SD.**
+
+## Beta(1,1) prior for the extended variance allocation
+
+With the new transition-level random effects, Model 1's ratio $\tau_\mu^2/(\tau_\mu^2+\sigma^2)$ no longer includes all between-participant variation. Because each complete attempt contains one observation from each of five transitions, we define the *average transition-adjusted between-participant variance* and its total scale by
+
+\[
+\begin{aligned}
+ B_2 &= \tau_\mu^2+\frac{1}{5}\sum_{k=2}^{5}\tau_{u,k}^2,\\
+ S_2 &= \sqrt{B_2+\sigma^2},\\
+ \rho_2 &= \frac{B_2}{B_2+\sigma^2}.
+\end{aligned}
+\]
+
+The equal transition weights reflect our fixed-password design; they are not a general definition for datasets with unequal transition frequencies. Fixed transition means $\delta_k$ are excluded from this *transition-adjusted* decomposition. Independence of $b_i$ and the $u_{ik}$ is also essential to the simple expression for $B_2$.
+
+As in Model 1, we specify
+
+\[
+\boxed{\rho_2\sim\operatorname{Beta}(1,1),\qquad S_2\sim\operatorname{Rayleigh}(0.5)}
+\]
+
+with independence between $\rho_2$ and $S_2$. An additional allocation vector divides $B_2$ among the intercept and four transition effects:
+
+\[
+\mathbf q=\frac{\bigl(\tau_\mu^2,\tau_{u,2}^2/5,\ldots,\tau_{u,5}^2/5\bigr)}{B_2}
+\sim\operatorname{Dirichlet}(1/2,1/2,1/2,1/2,1/2).
+\]
+
+The $\mathbf q$ prior retains the allocation *within the mean hierarchy* implied by equal-scale independent half-normal priors on the five **variance-contribution SDs**. We have not claimed that a uniform prior on $\rho_2$ is uniform over $\mathbf q$. This gives Model 2 the same priors on $S$ and the *aggregate* between-participant variance share as Model 1, but introduces an explicit prior on how the additional mean components divide that share.
+
+**Implementation.** For the prior construction, first assign independent half-normal(0, 0.5) priors to $\tau_\mu$, $\tau_{u,k}/\sqrt5$ ($k=2,\ldots,5$), and $\sigma$. These imply $\rho_2\sim\operatorname{Beta}(5/2,1/2)$ and a scaled $\chi_6$ distribution for $S_2$. A joint Stan log-density correction replaces the implied Beta prior with Beta(1,1) **and** replaces the implied $\chi_6$ prior on $S_2$ with Rayleigh(0.5). The $\mathbf q$ prior remains unchanged. Thus the revised transition-SD base priors differ from the exploratory half-normal(0,0.5) priors used in our *previous* Model 2 fit; those results must be regenerated.
+
+```{r transition-fit}
+formula_trans <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 + transition || participant_id)
+)
+
+# With treatment coding, sd_1[1] is participant intercept SD,
+# sd_1[2:5] are the four participant-specific transition SDs.
+# A factor of 1/5 turns their squared SDs into average variance
+# contributions across the five equally represented transitions.
+B2_expr <- paste0(
+  "(square(sd_1[1]) + (",
+  paste(sprintf("square(sd_1[%d])", 2:5), collapse = " + "),
+  ") / 5.0)"
+)
+S2_expr <- paste0("sqrt(", B2_expr, " + square(sigma))")
+rho2_expr <- paste0("(", B2_expr, " / (", B2_expr, " + square(sigma)))")
+
+# Under the convenient equal-scale half-normal base prior for
+# [tau_mu, tau_u2/sqrt(5), ..., tau_u5/sqrt(5), sigma]:
+# rho2 ~ Beta(5/2,1/2), S2 ~ 0.5 * Chi(df=6), and
+# q ~ Dirichlet(1/2, ..., 1/2), independently.
+#
+# The beta terms replace the rho2 prior. The -4*log(S2)
+# factor changes the Chi_6 radial density (proportional to
+# S2^5 exp(-S2^2/(2*0.5^2))) to a Rayleigh radial density
+# (proportional to S2 exp(-S2^2/(2*0.5^2))). Additive
+# normalization constants do not affect posterior sampling.
+transition_beta_correction <- sprintf(
+  "target += beta_lpdf(%s | 1, 1) - beta_lpdf(%s | 2.5, 0.5) - 4 * log(%s);",
+  rho2_expr, rho2_expr, S2_expr
+)
+
+slope_prior_scale <- format(0.5 * sqrt(5), digits = 16)
+slope_prior <- paste0("normal(0, ", slope_prior_scale, ")")
+
+priors_trans <- c(
+  set_prior("normal(5.2, 0.35)", class = "b", coef = "Intercept"),
+  set_prior("normal(0, 0.35)", class = "b"),
+  set_prior("normal(0, 0.5)", class = "sd", group = "participant_id",
+            coef = "Intercept"),
+  set_prior(slope_prior, class = "sd", group = "participant_id",
+            coef = "transitionlog_pp_2"),
+  set_prior(slope_prior, class = "sd", group = "participant_id",
+            coef = "transitionlog_pp_3"),
+  set_prior(slope_prior, class = "sd", group = "participant_id",
+            coef = "transitionlog_pp_4"),
+  set_prior(slope_prior, class = "sd", group = "participant_id",
+            coef = "transitionlog_pp_5"),
+  set_prior("normal(0, 0.5)", class = "sigma"),
+  set_prior(transition_beta_correction, check = FALSE)
+)
+
+# Verify Stan's actual parameter layout BEFORE expensive sampling.
+# This code assumes one five-component, uncorrelated sd_1 vector;
+# stop rather than applying the joint prior to the wrong SDs.
+code_trans <- stancode(
+  formula_trans, data = long_data, family = gaussian(),
+  prior = priors_trans
+)
+stan_data_trans <- standata(
+  formula_trans, data = long_data, family = gaussian(),
+  prior = priors_trans
+)
+stopifnot(
+  !is.null(stan_data_trans$M_1),
+  as.integer(stan_data_trans$M_1) == 5L,
+  all(vapply(paste0("sd_1[", 1:5, "]"),
+             grepl, logical(1), x = code_trans, fixed = TRUE)),
+  grepl("beta_lpdf", code_trans, fixed = TRUE)
+)
+
+trans_dir <- file.path(output_root, "participant_transition_fit")
+dir.create(trans_dir, recursive = TRUE, showWarnings = FALSE)
+
+# New cache name: NEVER reuse the former half-normal Model 2 fit.
+fit_trans <- brm(
+  formula_trans, data = long_data, family = gaussian(),
+  prior = priors_trans, chains = 4, cores = 4,
+  iter = 4000, warmup = 2000, seed = 20261126,
+  control = list(adapt_delta = 0.95, max_treedepth = 12),
+  file = file.path(trans_dir, "participant_transitions_beta11_v1"),
+  file_refit = "on_change", refresh = 100
+)
+```
+
+## Findings and MCMC diagnostics
+
+The fitted participant-specific transition SDs describe the heterogeneity of relative typing profiles across participants. 
+
+```{r transition-sd-table}
+sd_trans <- as.data.frame(brms::VarCorr(fit_trans)$participant_id$sd)
+sd_trans$effect <- rownames(sd_trans)
+sd_trans %>%
+  select(effect, Estimate, Q2.5, Q97.5) %>%
+  mutate(across(where(is.numeric), ~round(.x, 3))) %>%
+  kable(caption = "Between-participant SDs, Beta(1,1) Model 2 (log scale)")
+```
+
+```{r transition-allocation-summary}
+post_trans <- posterior::as_draws_df(fit_trans)
+mean_sd_cols <- c(
+  "sd_participant_id__Intercept",
+  paste0("sd_participant_id__transitionlog_pp_", 2:5)
+)
+stopifnot(all(c(mean_sd_cols, "sigma") %in% names(post_trans)))
+
+B2_draw <- post_trans[[mean_sd_cols[1]]]^2 +
+  rowSums(as.matrix(post_trans[, mean_sd_cols[-1]])^2) / 5
+sigma2_draw <- post_trans[["sigma"]]
+S2_draw <- sqrt(B2_draw + sigma2_draw^2)
+rho2_draw <- B2_draw / S2_draw^2
+
+rho2_summary <- quantile(rho2_draw, c(.025, .5, .975))
+S2_summary <- quantile(S2_draw, c(.025, .5, .975))
+sigma2_median <- median(sigma2_draw)
+sigma1_median <- median(posterior::as_draws_df(fit)[["sigma"]])
+resid_var_reduction <- 100 * (1 - (sigma2_median / sigma1_median)^2)
+
+kable(
+  data.frame(
+    quantity = c("rho2: mean participant variance share", "S2: total SD"),
+    lower_95 = c(rho2_summary[1], S2_summary[1]),
+    median = c(rho2_summary[2], S2_summary[2]),
+    upper_95 = c(rho2_summary[3], S2_summary[3])
+  ) %>% mutate(across(where(is.numeric), ~round(.x, 3))),
+  caption = "Posterior variance-allocation quantities (Model 2)"
+)
+```
+
+The posterior median of $\rho_2$ is `r sprintf("%.3f", rho2_summary[2])` (95% credible interval `r sprintf("[%.3f, %.3f]", rho2_summary[1], rho2_summary[3])`). **This differs from Model 1's estimand**, which included only the random-intercept variance in its numerator; it should not be interpreted as a direct prior-sensitivity comparison between the models.
+
+The common residual SD changes from `r sprintf("%.3f", sigma1_median)` in Model 1 to `r sprintf("%.3f", sigma2_median)` in Model 2, corresponding to a `r sprintf("%.1f", abs(resid_var_reduction))`% `r if (resid_var_reduction >= 0) "reduction" else "increase"` in residual variance. This is an in-sample model decomposition, not evidence of improved authentication on held-out weeks.
+
+```{r transition-diagnostics}
+trans_diag <- posterior::summarise_draws(
+  posterior::as_draws_array(fit_trans),
+  "rhat", "ess_bulk", "ess_tail"
+)
+flag_trans <- trans_diag %>%
+  filter((is.finite(rhat) & rhat >= 1.01) |
+         (is.finite(ess_bulk) & ess_bulk < 400) |
+         (is.finite(ess_tail) & ess_tail < 400))
+np_trans <- brms::nuts_params(fit_trans)
+divergent_trans <- sum(np_trans$Value[np_trans$Parameter == "divergent__"])
+intercept_ess_trans <- trans_diag$ess_bulk[trans_diag$variable == "b_Intercept"]
+
+knitr::kable(data.frame(
+  diagnostic = c("Intercept bulk ESS", "Minimum bulk ESS", "Maximum R-hat",
+                 "Flagged parameters", "Divergences"),
+  value = c(round(intercept_ess_trans),
+            round(min(trans_diag$ess_bulk, na.rm = TRUE)),
+            round(max(trans_diag$rhat, na.rm = TRUE), 4),
+            nrow(flag_trans), divergent_trans)
+), caption = "Beta(1,1) Model 2 sampler diagnostics")
+```
+
+The new intercept bulk ESS is `r round(intercept_ess_trans)`, compared with about 160 under Model 1. Check unrounded $\hat R$, effective sample sizes, and divergent transitions before treating the posterior summaries as reliable.
+
+## Transition-specific posterior predictive checks
+
+We now repeat the transition-specific predictive checks using the **refitted** model, rather than carrying numerical diagnostics over from the previous half-normal fit. The observed `i -> o` timings show two concentrations, around 60--85 ms and 140--165 ms. The posterior predictive panels indicate whether the revised allocation prior changes the model's ability to reproduce them. Bimodality in observed data does not imply a multimodal parameter posterior or automatically justify a mixture model.
+
+```{r transition-ppc, fig.cap="Beta(1,1) participant-specific mean model: posterior predictive density by transition."}
+set.seed(20261127)
+yrep_trans <- posterior_predict(fit_trans, ndraws = 100)
+p_trans <- bayesplot::ppc_dens_overlay_grouped(
+  y = exp(long_data$log_pp), yrep = exp(yrep_trans),
+  group = long_data$transition
+)
+print(p_trans +
+  coord_cartesian(xlim = c(0, 750)) +
+  labs(x = "Press-to-press interval (ms)", y = "Density"))
+```
+
+# Diagnosing the `i -> o` mismatch
+
+## Observed bimodality and participant consistency
+
+An observed histogram confirms two concentrations of `i -> o` intervals, rather than a feature introduced solely by kernel-density smoothing. We then calculate, for each participant, the fraction of these intervals below 110 ms.
+
+```{r observed-transition4}
+transition4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(pp_ms = exp(log_pp))
+print(ggplot(transition4, aes(x = pp_ms)) +
+  geom_histogram(binwidth = 10, fill = "#3777aa", color = "white") +
+  coord_cartesian(xlim = c(0, 350)) +
+  labs(x = "Press-to-press interval (ms)", y = "Count"))
+```
+
+A participant-level check found 40 participants with no `i -> o` intervals below 110 ms, 7 with all intervals below the threshold, and 38 with both. This observed polarization suggests participant-specific structure, though the unequal number of attempts per participant contributes sampling variation.
+
+## Posterior predictive check of fast/slow consistency
+
+The following comparison will be regenerated from the Beta(1,1) Model 2 posterior, allowing us to test whether the revised prior resolves any of the participant-level consistency mismatch.
+
+```{r transition4-fast-check}
+idx4 <- which(long_data$transition == "log_pp_4")
+participant_positions <- split(
+  seq_along(idx4), long_data$participant_id[idx4], drop = TRUE
+)
+fast_prop <- function(log_intervals) {
+  vapply(participant_positions,
+         function(j) mean(exp(log_intervals[j]) < 110),
+         numeric(1))
+}
+fast_counts <- function(p) c(
+  always_slow = sum(p == 0),
+  mixed = sum(p > 0 & p < 1),
+  always_fast = sum(p == 1)
+)
+obs_prop <- fast_prop(long_data$log_pp[idx4])
+rep_prop <- t(apply(yrep_trans[, idx4, drop = FALSE], 1, fast_prop))
+obs_counts <- fast_counts(obs_prop)
+rep_counts <- t(apply(rep_prop, 1, fast_counts))
+counts_table <- rbind(
+  Observed = obs_counts,
+  `PPC 2.5%` = apply(rep_counts, 2, quantile, .025),
+  `PPC median` = apply(rep_counts, 2, median),
+  `PPC 97.5%` = apply(rep_counts, 2, quantile, .975)
+)
+knitr::kable(round(counts_table, 1),
+             caption = "Participant counts by fast/slow category (threshold: 110 ms)")
+```
+
+The observed number of always-slow participants is `r obs_counts[["always_slow"]]`; the new model's posterior predictive median is `r round(median(rep_counts[, "always_slow"]), 1)`, with the 95% predictive interval `r sprintf("[%.1f, %.1f]", quantile(rep_counts[, "always_slow"], .025), quantile(rep_counts[, "always_slow"], .975))`. Whether this discrepancy persists after refitting is an empirical question, not assumed from the previous model.
+
+```{r participant-fast-scatter}
+comparison <- data.frame(
+  participant = names(obs_prop),
+  observed = unname(obs_prop),
+  predicted = colMeans(rep_prop)
+)
+print(ggplot(comparison, aes(x = predicted, y = observed)) +
+  geom_point(alpha = .7) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted fraction below 110 ms", y = "Observed fraction below 110 ms"))
+```
+
+
+## Evidence concerning the common residual SD
+
+Model 2 retains a **single** common residual SD $\sigma$; its fitted posterior median is `r sprintf("%.3f", sigma2_median)` on the log scale. Under the Gaussian observation model, about 68% of intervals lie within a multiplicative factor $\exp(\pm\sigma)$ of their conditional median. Yet the empirical within-participant SDs for `i -> o` (restricted to participants with at least 10 observations) vary substantially: median 0.297, first quartile 0.169, and third quartile 0.467, with values from about 0.05 to 1.00.
+
+```{r participant-sd-plot}
+within_sd <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  group_by(participant_id) %>%
+  summarise(n = n(), sd_log = sd(log_pp), .groups = "drop") %>%
+  filter(n >= 10)
+sigma_hat <- sigma2_median
+print(ggplot(within_sd, aes(x = sd_log)) +
+  geom_histogram(binwidth = .05, fill = "#3777aa", color = "white") +
+  geom_vline(xintercept = sigma_hat,
+             color = "#b91c1c", linetype = "dashed") +
+  labs(x = "Within-participant SD (log scale)", y = "Participants"))
+```
+
+These empirical sample SDs are noisy, especially for small attempt counts, and sensitive to outliers and dependence across sessions. 
+
+# Model 3: Proposed distributional multilevel model (not yet fitted)
+
+Rather than clustering participants into consistency groups before fitting, we propose partially pooling participant-specific **residual SDs** as well as their means. We also allow the five transitions to have different baseline residual SDs:
+
+\[
+\begin{aligned}
+ y_{iak}&\sim\mathcal N(\mu_{ik},\sigma_{ik}^2),\\
+ \mu_{ik}&=\alpha+\delta_k+b_i+u_{ik},\\
+ \log\sigma_{ik}&=\gamma_0+\gamma_k+v_i,\\
+ b_i&\sim\mathcal N(0,\tau_\mu^2),\\
+ u_{ik}&\sim\mathcal N(0,\tau_{u,k}^2),\\
+ v_i&\sim\mathcal N(0,\tau_\sigma^2).
+\end{aligned}
+\]
+
+The reference transition uses $\delta_1=\gamma_1=u_{i1}=0$. We initially omit correlations between participant-level mean and scale effects; this is a simplifying assumption to be evaluated later. The model still assumes normally distributed, conditionally independent residuals. 
+
+| Parameter | Meaning |
+|:---|:---|
+| $\alpha$, $\delta_k$ | Population mean log timing at the reference transition, and population transition offsets |
+| $b_i$, $u_{ik}$ | Participant departure in overall timing, and participant-specific transition departure |
+| $\tau_\mu$, $\tau_{u,k}$ | Between-participant SDs of the mean random effects |
+| $\gamma_0$, $\gamma_k$ | Population log residual SD at the reference transition, and transition-specific scale offset |
+| $v_i$ | Participant-specific deviation in log residual SD |
+| $\tau_\sigma$ | Between-participant SD of the participant log-residual-SD effects |
+| $\mu_{ik}$, $\sigma_{ik}$ | Participant- and transition-specific mean log timing and residual SD |
+
+Because $\sigma_{ik}=\exp(\gamma_0+\gamma_k+v_i)>0$, participant-specific variability is automatically positive. When information for participant $i$ is weak, the hierarchical prior pulls $v_i$ toward zero, so their SD approaches the population transition-specific value; with more informative observations, their individual consistency can be estimated more distinctly. This **adds partial pooling in the scale parameter**, whereas Models 1 and 2 partially pooled only the mean.
+
+```{r hierarchical-model-graph, fig.width=8, fig.height=5.5, fig.cap="Dependency diagram of the proposed distributional multilevel model. Purple: population parameters; blue: participant effects; green: deterministic predictors; red: observed log interval."}
+dot_code <- '
+digraph Keystroke {
+  graph [rankdir=TB, bgcolor=white, nodesep=0.36, ranksep=0.48,
+         fontname="DejaVu Sans", pad=0.2]
+  node [shape=ellipse, style=filled, fontname="DejaVu Sans", fontsize=13]
+  edge [color="#475569", arrowsize=0.65]
+
+  alpha     [label="alpha", fillcolor="#EDE9FE"]
+  delta     [label="delta_k", fillcolor="#EDE9FE"]
+  tau_mu    [label="tau_mu", fillcolor="#EDE9FE"]
+  tau_u     [label="tau_u,k", fillcolor="#EDE9FE"]
+  gamma0    [label="gamma_0", fillcolor="#EDE9FE"]
+  gamma_k   [label="gamma_k", fillcolor="#EDE9FE"]
+  tau_sigma [label="tau_sigma", fillcolor="#EDE9FE"]
+
+  subgraph cluster_participant {
+    label="Participants: i = 1, ..., N"
+    style=rounded; color="#94A3B8"
+    b_i [label="b_i", fillcolor="#DBEAFE"]
+    v_i [label="v_i", fillcolor="#DBEAFE"]
+
+    subgraph cluster_transition {
+      label="Transitions: k = 1, ..., 5"
+      style=rounded; color="#94A3B8"
+      u_ik [label="u_ik", fillcolor="#DBEAFE"]
+      mu_ik [label="mu_ik", fillcolor="#DCFCE7"]
+      log_sigma [label="log(sigma_ik)", fillcolor="#DCFCE7"]
+
+      subgraph cluster_attempt {
+        label="Attempts: a = 1, ..., n_i"
+        style=rounded; color="#CBD5E1"
+        y_iak [label="y_iak", fillcolor="#FEE2E2", color="#DC2626"]
+      }
+    }
+  }
+  tau_mu -> b_i
+  tau_u -> u_ik
+  tau_sigma -> v_i
+  alpha -> mu_ik
+  delta -> mu_ik
+  b_i -> mu_ik
+  u_ik -> mu_ik
+  gamma0 -> log_sigma
+  gamma_k -> log_sigma
+  v_i -> log_sigma
+  mu_ik -> y_iak
+  log_sigma -> y_iak
+}
+'
+
+# Graphviz is a system executable, not an R package.
+dot_exe <- Sys.which("dot")
+if (!nzchar(dot_exe)) stop("Graphviz not found: sudo pacman -S graphviz")
+writeLines(dot_code, "hierarchical_model.dot")
+status <- system2(dot_exe,
+  args = c("-Tpng", "-Gdpi=170", "hierarchical_model.dot",
+           "-o", "hierarchical_model.png"))
+stopifnot(status == 0, file.exists("hierarchical_model.png"))
+knitr::include_graphics("hierarchical_model.png")
+```
+

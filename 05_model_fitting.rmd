@@ -1,0 +1,1131 @@
+---
+title: "Model fitting: Keystroke Hierarchical Model"
+author: "Tony"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    number_sections: true
+---
+```{r baseline-fit, echo=FALSE, message=FALSE, warning=FALSE}
+
+library(brms)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(bayesplot)
+
+# --------------------------------------------------
+# 1. Prepare data
+# --------------------------------------------------
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+data <- read.csv(input_path)
+
+long_data <- data %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_data$transition) == 5,
+  !anyNA(long_data$participant_id)
+)
+
+# --------------------------------------------------
+# 2. Model specification
+# --------------------------------------------------
+
+model_formula <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 | participant_id)
+)
+
+# --------------------------------------------------
+# 3. Priors
+# --------------------------------------------------
+
+model_priors <- c(
+  # Baseline log-PP interval
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b",
+    coef = "Intercept"
+  ),
+
+  # Transition offsets
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+
+  # Between-participant SD (half-normal)
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd",
+    group = "participant_id"
+  ),
+
+  # Residual SD (half-normal)
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sigma"
+  )
+)
+
+print(
+  get_prior(
+    model_formula,
+    data = long_data,
+    family = gaussian()
+  )
+)
+
+
+# --------------------------------------------------
+# 4. Fit the model (load cached fit if available)
+# --------------------------------------------------
+
+fit_path <- "keystroke_hierarchical_fit.rds"
+
+if (file.exists(fit_path)) {
+
+  message("Loading previously fitted model...")
+  fit <- readRDS(fit_path)
+
+} else {
+
+  message("No saved model found. Running MCMC...")
+
+  fit <- brm(
+    formula = model_formula,
+    data = long_data,
+    family = gaussian(),
+    prior = model_priors,
+    chains = 4,
+    cores = 4,
+    iter = 2000,
+    warmup = 1000,
+    seed = 111,
+    control = list(
+      adapt_delta = 0.95,
+      max_treedepth = 12
+    )
+  )
+
+  saveRDS(fit, fit_path)
+
+  message("Model fitted and saved to: ", fit_path)
+}
+
+
+# --------------------------------------------------
+# 5. Inspect posterior and sampling diagnostics
+# --------------------------------------------------
+
+summary(fit)
+plot(fit)
+
+# --------------------------------------------------
+# 6. Initial posterior predictive checks
+# --------------------------------------------------
+
+# On the log scale
+pp_check(
+  fit,
+  type = "dens_overlay",
+  ndraws = 40
+)
+
+# On the original millisecond scale
+y_obs_ms <- exp(long_data$log_pp)
+
+y_rep_ms <- exp(
+  posterior_predict(fit, ndraws = 40)
+)
+
+p_ms <- ppc_dens_overlay(
+  y = y_obs_ms,
+  yrep = y_rep_ms
+) +
+  coord_cartesian(xlim = c(0, 1000)) +
+  labs(
+    title = "Posterior predictive check",
+    subtitle = "Press-to-press intervals in milliseconds",
+    x = "Interval (ms)"
+  )
+
+print(p_ms)
+
+ggsave(
+  "posterior_predictive_ms.png",
+  p_ms,
+  width = 10,
+  height = 6,
+  dpi = 150
+)
+
+```
+
+# Base line model
+
+## First fit
+The fitted model estimates a population-level intercept of $\alpha$ = 5.23 (95% credible interval: [5.17, 5.31]), corresponding to a baseline press-to-press interval of approximately 187 ms for the reference transition (`a → c`) for a participant with zero random effect. Relative to this baseline, the estimated transition effects are +0.33 for `c → t`, −0.38 for `t → i`, −0.45 for `i → o`, and −0.11 for `o → n`; because these coefficients are on the log scale, they correspond to approximately 39% longer, 32% shorter, 36% shorter, and 10% shorter median intervals, respectively. The estimated between-participant standard deviation is $\tau_\mu = 0.33$, describing how much participants' underlying average log typing intervals vary around the population mean, while the residual standard deviation $\sigma = 0.48$ describes the variability of individual log intervals around their participant- and transition-specific expected values. Squaring these standard deviations gives an estimated variance decomposition of approximately 32% between-participant variation and 68% residual variation, closely matching our earlier exploratory decomposition of 31% and 69%, respectively.
+
+The initial MCMC diagnostics indicate incomplete convergence for the population intercept ($\hat R=1.03$, bulk ESS = 130), with some sampling inefficiency also present in the between-participant standard deviation (bulk ESS = 272), while the transition coefficients and residual standard deviation appear to mix satisfactorily.
+
+## Update to the baseline model
+
+```{r}
+
+library(brms)
+library(dplyr)
+library(tidyr)
+library(posterior)
+library(bayesplot)
+library(ggplot2)
+
+# ==================================================
+# 1. Paths and data preparation
+# ==================================================
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+output_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/baseline_fit"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+fit_path <- file.path(output_dir, "baseline_v2.rds")
+
+data <- read.csv(input_path)
+
+long_data <- data %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_data$transition) == 5,
+  !anyNA(long_data$participant_id)
+)
+
+# ==================================================
+# 2. Baseline hierarchical model
+# ==================================================
+
+model_formula <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 | participant_id)
+)
+
+# ==================================================
+# 3. Priors: unchanged from first fit
+# ==================================================
+
+model_priors <- c(
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b",
+    coef = "Intercept"
+  ),
+
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd",
+    group = "participant_id"
+  ),
+
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sigma"
+  )
+)
+
+# ==================================================
+# 4. Fit once; reuse saved model thereafter
+# ==================================================
+
+if (file.exists(fit_path)) {
+
+  message("Loading existing baseline fit...")
+  fit <- readRDS(fit_path)
+
+} else {
+
+  message("Fitting updated baseline model...")
+
+  fit <- brm(
+    formula = model_formula,
+    data = long_data,
+    family = gaussian(),
+    prior = model_priors,
+    chains = 4,
+    cores = 4,
+    iter = 4000,
+    warmup = 2000,
+    seed = 20261126,
+    control = list(
+      adapt_delta = 0.95,
+      max_treedepth = 12
+    ),
+    refresh = 0
+  )
+
+  saveRDS(fit, fit_path)
+}
+
+# ==================================================
+# 5. Posterior summary
+# ==================================================
+
+print(summary(fit))
+print(prior_summary(fit))
+
+# ==================================================
+# 6. Mixing diagnostics for ALL parameters
+# ==================================================
+
+draws <- posterior::as_draws_array(fit)
+
+diagnostics <- posterior::summarise_draws(
+  draws,
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+# Print the 20 worst parameters by bulk ESS
+diagnostics %>%
+  arrange(ess_bulk) %>%
+  select(variable, rhat, ess_bulk, ess_tail) %>%
+  head(20) %>%
+  print()
+
+# Flag parameters that fail diagnostic thresholds
+problems <- diagnostics %>%
+  filter(
+    (is.finite(rhat) & rhat >= 1.01) |
+    (is.finite(ess_bulk) & ess_bulk < 400) |
+    (is.finite(ess_tail) & ess_tail < 400)
+  )
+
+cat("\nParameters requiring attention:\n")
+print(problems)
+
+# Check divergent transitions
+np <- brms::nuts_params(fit)
+
+n_divergent <- sum(
+  np$Value[np$Parameter == "divergent__"]
+)
+
+cat("\nDivergent transitions:", n_divergent, "\n")
+
+# ==================================================
+# 7. Trace plots for previously problematic parameters
+# ==================================================
+
+bayesplot::mcmc_trace(
+  as.array(fit),
+  pars = c(
+    "b_Intercept",
+    "sd_participant_id__Intercept"
+  )
+)
+
+# ==================================================
+# 8. Posterior variance decomposition
+# ==================================================
+
+post <- posterior::as_draws_df(fit)
+
+tau <- post[["sd_participant_id__Intercept"]]
+sigma <- post[["sigma"]]
+
+rho <- tau^2 / (tau^2 + sigma^2)
+
+cat("\nPosterior between-participant variance share:\n")
+
+print(
+  quantile(rho, c(0.025, 0.5, 0.975))
+)
+
+# ==================================================
+# 9. Posterior predictive checks
+# ==================================================
+
+# Log scale
+pp_check(
+  fit,
+  type = "dens_overlay",
+  ndraws = 40
+)
+
+# Original millisecond scale
+yrep_ms <- exp(
+  posterior_predict(fit, ndraws = 40)
+)
+
+bayesplot::ppc_dens_overlay(
+  y = exp(long_data$log_pp),
+  yrep = yrep_ms
+) +
+  coord_cartesian(xlim = c(0, 1000)) +
+  labs(
+    title = "Baseline model: posterior predictive check",
+    x = "Press-to-press interval (ms)"
+  )
+```
+
+
+
+```{r}
+library(brms)
+library(ggplot2)
+library(bayesplot)
+
+# Posterior predictive check: log scale
+p_log <- brms::pp_check(
+  fit,
+  type = "dens_overlay",
+  ndraws = 40
+)
+
+print(p_log)
+
+# Posterior predictive check: milliseconds
+y_obs_ms <- exp(long_data$log_pp)
+
+y_rep_ms <- exp(
+  posterior_predict(fit, ndraws = 40)
+)
+
+p_ms <- bayesplot::ppc_dens_overlay(
+  y = y_obs_ms,
+  yrep = y_rep_ms
+)
+
+p_ms <- p_ms +
+  ggplot2::coord_cartesian(xlim = c(0, 1000)) +
+  ggplot2::labs(
+    title = "Baseline posterior predictive check",
+    x = "Press-to-press interval (ms)"
+  )
+
+print(p_ms)
+```
+
+```{r}
+
+
+library(ggplot2)
+library(bayesplot)
+
+p <- bayesplot::ppc_dens_overlay_grouped(
+  y = exp(long_data$log_pp),
+  yrep = yrep_ms,
+  group = long_data$transition
+)
+
+p + coord_cartesian(xlim = c(0, 750)) +
+  labs(
+    title = "Posterior predictive checks by transition",
+    x = "Press-to-press interval (ms)",
+    y = "Density"
+  )
+
+```
+
+
+# Diagnosing the intercept mixing
+```{r}
+
+post <- posterior::as_draws_df(fit)
+
+random_cols <- grep(
+  "^r_participant_id\\[.*?,Intercept\\]$",
+  names(post),
+  value = TRUE
+)
+
+mean_b <- rowMeans(
+  as.matrix(post[, random_cols, drop = FALSE])
+)
+
+# Correlation between the intercept and
+# average participant effect
+cor(post$b_Intercept, mean_b)
+```
+
+
+# Diagnosing the sum of the intercept and participant effects
+```{r}
+# Use a regular data frame to avoid draws_df metadata warnings
+post_df <- as.data.frame(post)
+
+random_cols <- grep(
+  "^r_participant_id\\[.*?,Intercept\\]$",
+  names(post_df),
+  value = TRUE
+)
+
+mean_b <- rowMeans(
+  post_df[, random_cols, drop = FALSE]
+)
+
+# Average participant-specific baseline location
+post$average_participant_location <- post$b_Intercept + mean_b
+
+# Compare sampling diagnostics
+diagnostics_new <- posterior::summarise_draws(
+  post,
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+diagnostics_new[
+  diagnostics_new$variable %in%
+    c("b_Intercept", "average_participant_location"),
+]
+
+```
+
+Further investigation revealed a strong negative posterior correlation ($r=-0.961$) between the population intercept and the mean participant-specific random effect. While the population intercept exhibited poor mixing ($\hat R=1.02$, bulk ESS = 184), their sum, representing the average fitted intercept across participants, mixed substantially better ($\hat R=1.00$, bulk ESS = 2,539). This suggests that the sampling inefficiency is associated with posterior dependence between the population intercept and participant effects, rather than an inability to efficiently estimate their combined contribution.
+
+## Participant specific transition effects
+
+
+```{r participant-transition-model}
+library(brms)
+library(dplyr)
+library(tidyr)
+library(posterior)
+library(bayesplot)
+library(ggplot2)
+
+# ==================================================
+# 1. Prepare data independently of previous chunks
+# ==================================================
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+output_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/participant_transition_fit"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+data_trans <- read.csv(input_path)
+
+long_trans <- data_trans %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_trans$transition) == 5,
+  nlevels(long_trans$participant_id) == 85,
+  !anyNA(long_trans$log_pp)
+)
+
+# ==================================================
+# 2. Extended hierarchical model
+# ==================================================
+
+# The baseline model uses:
+# (1 | participant_id)
+#
+# The extended model allows participant-specific
+# intercepts AND participant-specific transition effects.
+#
+# || excludes correlations among random coefficients
+# in this initial specification.
+
+formula_trans <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 + transition || participant_id)
+)
+
+# ==================================================
+# 3. Priors
+# ==================================================
+
+priors_trans <- c(
+
+  # Population baseline
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b",
+    coef = "Intercept"
+  ),
+
+  # Shared transition effects
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+
+  # SDs of participant intercepts and transition effects
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd",
+    group = "participant_id"
+  ),
+
+  # Common residual SD
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sigma"
+  )
+)
+
+# ==================================================
+# 4. Fit and cache the model
+# ==================================================
+
+# brms creates an .rds file automatically.
+# On subsequent runs, it loads the saved model
+# unless the model, priors, or data have changed.
+
+fit_trans <- brm(
+  formula = formula_trans,
+  data = long_trans,
+  family = gaussian(),
+  prior = priors_trans,
+
+  chains = 4,
+  cores = 4,
+  iter = 4000,
+  warmup = 2000,
+
+  seed = 20261126,
+
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+
+  file = file.path(
+    output_dir,
+    "participant_transitions_v1"
+  ),
+  file_refit = "on_change",
+  refresh = 0
+)
+
+# ==================================================
+# 5. Posterior summary
+# ==================================================
+
+print(summary(fit_trans))
+print(prior_summary(fit_trans))
+
+# ==================================================
+# 6. MCMC diagnostics
+# ==================================================
+
+draws_trans <- posterior::as_draws_array(fit_trans)
+
+diagnostics_trans <- posterior::summarise_draws(
+  draws_trans,
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+# Display the 20 worst-mixing parameters
+print(
+  diagnostics_trans %>%
+    arrange(ess_bulk) %>%
+    select(variable, rhat, ess_bulk, ess_tail) %>%
+    head(20)
+)
+
+# Count problematic parameters
+problem_trans <- diagnostics_trans %>%
+  filter(
+    (is.finite(rhat) & rhat >= 1.01) |
+    (is.finite(ess_bulk) & ess_bulk < 400) |
+    (is.finite(ess_tail) & ess_tail < 400)
+  )
+
+cat(
+  "\nParameters requiring attention:",
+  nrow(problem_trans), "\n"
+)
+
+# Divergent transitions
+np_trans <- brms::nuts_params(fit_trans)
+
+cat(
+  "Divergent transitions:",
+  sum(np_trans$Value[np_trans$Parameter == "divergent__"]),
+  "\n"
+)
+
+# ==================================================
+# 7. Examine participant-specific transition variation
+# ==================================================
+
+# Extract group-level standard deviations.
+# These describe how much participants differ
+# in baseline timing and in each transition effect.
+
+print(
+  VarCorr(fit_trans)$participant_id
+)
+
+# ==================================================
+# 8. Posterior predictive checks
+# ==================================================
+
+# Simulate replicated observations from the posterior
+yrep_trans <- posterior_predict(
+  fit_trans,
+  ndraws = 40
+)
+
+# Pooled posterior predictive check on log scale
+print(
+  bayesplot::ppc_dens_overlay(
+    y = long_trans$log_pp,
+    yrep = yrep_trans
+  )
+)
+
+# Check each transition on original millisecond scale
+p_trans <- bayesplot::ppc_dens_overlay_grouped(
+  y = exp(long_trans$log_pp),
+  yrep = exp(yrep_trans),
+  group = long_trans$transition
+)
+
+print(
+  p_trans +
+    coord_cartesian(xlim = c(0, 750)) +
+    labs(
+      title = "Participant-specific transition model",
+      subtitle = "Posterior predictive checks by transition",
+      x = "Press-to-press interval (ms)",
+      y = "Density"
+    )
+)
+```
+
+The extended hierarchical model introduces participant-specific transition effects, allowing individuals to differ in their relative timing patterns across the five transitions. Sampling diagnostics improved substantially compared with the baseline model, with higher effective sample sizes and no divergent transitions.
+
+The estimated between-participant standard deviations of the additional transition effects ranged from 0.30 to 0.49 on the log scale, with the greatest heterogeneity observed for t → i and i → o. These results suggest substantial individual variation in transition-specific typing behaviour beyond differences in overall typing speed.
+
+The estimated residual standard deviation decreased from approximately 0.48 in the baseline model to 0.39 in the extended model, corresponding to a 34% reduction in residual variance. This suggests that participant-specific transition effects account for a meaningful portion of the variability previously attributed to residual noise.
+
+## Observed i -> o distribution
+```{r}
+
+long_trans %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(pp_ms = exp(log_pp)) %>%
+  ggplot(aes(x = pp_ms)) +
+  geom_histogram(
+    binwidth = 10,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  coord_cartesian(xlim = c(0, 350)) +
+  labs(
+    title = "Observed distribution: i -> o",
+    x = "Press-to-press interval (ms)",
+    y = "Count"
+  )
+```
+
+```{r}
+long_trans %>%
+  filter(transition == "log_pp_4") %>%
+  group_by(participant_id) %>%
+  summarise(
+    median_ms = median(exp(log_pp)),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = median_ms)) +
+  geom_histogram(binwidth = 10) +
+  labs(
+    title = "Participant medians for i -> o",
+    x = "Participant median interval (ms)",
+    y = "Number of participants"
+  )
+```
+
+```{r}
+transition4 <- long_trans %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(pp_ms = exp(log_pp))
+
+participant_modes <- transition4 %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    prop_fast = mean(pp_ms < 110),
+    median_ms = median(pp_ms),
+    .groups = "drop"
+  )
+
+ggplot(participant_modes, aes(x = prop_fast)) +
+  geom_histogram(
+    binwidth = 0.1,
+    boundary = 0,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Fast i -> o intervals by participant",
+    subtitle = "Fast defined as below 110 ms",
+    x = "Proportion of fast intervals",
+    y = "Number of participants"
+  )
+```
+
+# Number of participants who never type below 110ms
+
+```{r}
+# Observations corresponding to i -> o
+idx <- which(long_trans$transition == "log_pp_4")
+
+# Group observation positions by participant
+groups <- split(
+  seq_along(idx),
+  long_trans$participant_id[idx]
+)
+
+# Proportion of fast intervals per participant
+fast_prop <- function(log_values) {
+  vapply(
+    groups,
+    function(j) mean(exp(log_values[j]) < 110),
+    numeric(1)
+  )
+}
+
+# Count participants in each category
+count_categories <- function(p) {
+  c(
+    all_slow = sum(p == 0),
+    mixed = sum(p > 0 & p < 1),
+    all_fast = sum(p == 1)
+  )
+}
+
+# Observed counts
+observed <- count_categories(
+  fast_prop(long_trans$log_pp[idx])
+)
+
+# Replicated counts from the fitted model
+replicated <- t(apply(
+  yrep_trans[, idx, drop = FALSE],
+  1,
+  function(x) count_categories(fast_prop(x))
+))
+
+# Compare observed counts with posterior predictions
+rbind(
+  observed = observed,
+  apply(
+    replicated,
+    2,
+    quantile,
+    probs = c(0.025, 0.5, 0.975)
+  )
+)
+```
+
+```{r}
+# Observed proportion below 110 ms for every participant
+obs_prop <- fast_prop(long_trans$log_pp[idx])
+
+# Predicted proportions for each participant, across draws
+rep_prop <- t(apply(
+  yrep_trans[, idx, drop = FALSE],
+  1,
+  fast_prop
+))
+
+comparison <- data.frame(
+  participant = names(obs_prop),
+  observed = as.numeric(obs_prop),
+  predicted = colMeans(rep_prop),
+  lower = apply(rep_prop, 2, quantile, 0.025),
+  upper = apply(rep_prop, 2, quantile, 0.975)
+)
+
+ggplot(comparison, aes(x = predicted, y = observed)) +
+  geom_point(alpha = 0.7) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = "Observed vs predicted fast proportion",
+    x = "Predicted proportion below 110 ms",
+    y = "Observed proportion below 110 ms"
+  )
+```
+
+The estimated residual standard deviation of $\sigma=0.39$ on the log scale implies that, conditional on a participant's expected transition timing, approximately 68% of press-to-press intervals are predicted to fall within a multiplicative factor of $e^{\pm0.39}$ (approximately 0.68–1.48) of their conditional median. However, the observed within-participant variability differs substantially across individuals, suggesting that a common residual SD may be too restrictive.
+
+```{r}
+
+within_sd <- long_trans %>%
+  filter(transition == "log_pp_4") %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    mean_log = mean(log_pp),
+    sd_log = sd(log_pp),
+    .groups = "drop"
+  ) %>%
+  filter(n >= 10)
+
+ggplot(within_sd, aes(x = sd_log)) +
+  geom_histogram(
+    binwidth = 0.05,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 0.39,
+    color = "red",
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Within-participant variability: i -> o",
+    subtitle = "Red line: model residual SD = 0.39",
+    x = "Observed within-participant SD (log scale)",
+    y = "Number of participants"
+  )
+
+summary(within_sd$sd_log)
+```
+
+Half the participants have observed SDs below 0.297, while a substantial minority have much larger SDs.
+
+# New model
+
+
+## Proposed hierarchical model: Participant-specific residual variability
+
+The previous model allowed participants to differ in their expected transition timings but assumed a common residual standard deviation across all participants and transitions. Our posterior predictive checks suggest that this assumption may be too restrictive. We therefore propose extending the hierarchy or partial pooling to model both participant-specific mean timings and participant-specific residual variability.
+
+### Model specification
+
+Let \(y_{iak}\) denote the log press-to-press interval for participant \(i\), attempt \(a\), and transition \(k\), where \(i=1,\ldots,N\) and \(k=1,\ldots,5\).
+
+**Observation model:**
+
+\[
+y_{iak}\sim \mathcal{N}(\mu_{ik},\sigma_{ik}^{2}).
+\]
+
+**Mean model:**
+
+\[
+\mu_{ik}=\alpha+\delta_k+b_i+u_{ik}.
+\]
+
+**Residual standard deviation model:**
+
+\[
+\log\sigma_{ik}=\gamma_0+\gamma_k+v_i.
+\]
+
+The hierarchical random effects are specified as
+
+\[
+\begin{aligned}
+b_i &\sim \mathcal{N}(0,\tau_\mu^2),\\
+u_{ik} &\sim \mathcal{N}(0,\tau_{u,k}^2),\\
+v_i &\sim \mathcal{N}(0,\tau_\sigma^2).
+\end{aligned}
+\]
+
+For identifiability, the first transition (`a -> c`) is the reference category, with \(\delta_1=u_{i1}=\gamma_1=0\). Initially, we assume independence among the random effects. Priors for the population-level parameters and hierarchical standard deviations will be specified before fitting.
+
+### Parameter interpretation
+
+| Parameter | Interpretation |
+|---|---|
+| \(\alpha\) | Population mean log interval for the reference transition |
+| \(\delta_k\) | Population-level mean timing offset for transition \(k\) |
+| \(b_i\) | Participant-specific deviation in overall log timing |
+| \(u_{ik}\) | Participant-specific deviation for transition \(k\), beyond their overall timing effect |
+| \(\tau_\mu\) | Between-participant SD of overall timing effects |
+| \(\tau_{u,k}\) | Between-participant SD of transition-specific timing effects |
+| \(\gamma_0\) | Population log residual SD for the reference transition |
+| \(\gamma_k\) | Transition-specific offset in log residual SD |
+| \(v_i\) | Participant-specific deviation in log residual SD |
+| \(\tau_\sigma\) | Between-participant SD of log residual SD effects |
+| \(\mu_{ik}\) | Expected log interval for participant \(i\) and transition \(k\) |
+| \(\sigma_{ik}\) | Residual SD for participant \(i\) and transition \(k\) |
+
+### Motivation
+
+This extension introduces partial pooling in two components of the observation model:
+
+1. **Expected timing:** Participants have individual mean timing patterns through \(b_i\) and \(u_{ik}\).
+2. **Timing consistency:** Participants have individual residual standard deviations through \(v_i\), while transitions may have different baseline variability through \(\gamma_k\).
+
+For participants with limited data, the hierarchical structure shrinks their residual SD estimates toward the corresponding population-level values. Participants with more informative observations can exhibit greater deviations from those values.
+
+The objective is to investigate whether modelling heterogeneity in residual variability improves posterior predictive adequacy, particularly the observed consistency of fast and slow `i -> o` intervals across participants.
+
+
+```{r hierarchical-model-graph, echo=FALSE, fig.width=11, fig.height=7}
+
+dot_code <- '
+digraph Keystroke {
+
+  graph [
+    rankdir=TB,
+    bgcolor=white,
+    nodesep=0.45,
+    ranksep=0.6,
+    fontname="DejaVu Sans"
+  ]
+
+  node [
+    shape=ellipse,
+    style=filled,
+    fontname="DejaVu Sans",
+    fontsize=14
+  ]
+
+  edge [color="#475569", arrowsize=0.7]
+
+  # Population-level parameters
+  alpha     [label="alpha", fillcolor="#EDE9FE"]
+  delta     [label="delta_k", fillcolor="#EDE9FE"]
+  tau_mu    [label="tau_mu", fillcolor="#EDE9FE"]
+  tau_u     [label="tau_u,k", fillcolor="#EDE9FE"]
+  gamma0    [label="gamma_0", fillcolor="#EDE9FE"]
+  gamma_k   [label="gamma_k", fillcolor="#EDE9FE"]
+  tau_sigma [label="tau_sigma", fillcolor="#EDE9FE"]
+
+  subgraph cluster_participant {
+    label="Participants: i = 1, ..., N"
+    style=rounded
+    color="#94A3B8"
+
+    b_i [label="b_i", fillcolor="#DBEAFE"]
+    v_i [label="v_i", fillcolor="#DBEAFE"]
+
+    subgraph cluster_transition {
+      label="Transitions: k = 1, ..., 5"
+      style=rounded
+      color="#94A3B8"
+
+      u_ik [label="u_ik", fillcolor="#DBEAFE"]
+
+      mu_ik [
+        label="mu_ik",
+        fillcolor="#DCFCE7"
+      ]
+
+      log_sigma [
+        label="log(sigma_ik)",
+        fillcolor="#DCFCE7"
+      ]
+
+      subgraph cluster_attempt {
+        label="Attempts: a = 1, ..., n_i"
+        style=rounded
+        color="#CBD5E1"
+
+        y_iak [
+          label="y_iak",
+          fillcolor="#FEE2E2",
+          color="#DC2626"
+        ]
+      }
+    }
+  }
+
+  # Hierarchical random effects
+  tau_mu -> b_i
+  tau_u -> u_ik
+  tau_sigma -> v_i
+
+  # Mean model
+  alpha -> mu_ik
+  delta -> mu_ik
+  b_i -> mu_ik
+  u_ik -> mu_ik
+
+  # Residual SD model
+  gamma0 -> log_sigma
+  gamma_k -> log_sigma
+  v_i -> log_sigma
+
+  # Observation model
+  mu_ik -> y_iak
+  log_sigma -> y_iak
+}
+'
+
+# Export
+writeLines(dot_code, "hierarchical_model.dot")
+
+dot <- Sys.which("dot")
+stopifnot(nzchar(dot))
+
+status <- system2(
+  dot,
+  args = c(
+    "-Tpng",
+    "-Gdpi=180",
+    "hierarchical_model.dot",
+    "-o",
+    "hierarchical_model.png"
+  )
+)
+
+stopifnot(status == 0)
+
+knitr::include_graphics("hierarchical_model.png")
+```

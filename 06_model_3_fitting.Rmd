@@ -1,0 +1,887 @@
+---
+title: "Hierarchical modelling of keystroke timing, model 3"
+author: "Tony"
+date: "2026-11-26"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+geometry: margin=0.85in
+fontsize: 10pt
+---
+
+
+# Model specification
+
+Model 2 allowed participants to differ in their overall mean
+typing speed and in their transition-specific mean timings.
+However, it assumed a common residual standard deviation
+across all participants and transitions.
+
+Our posterior predictive checks suggest that this assumption
+may be too restrictive. Some participants appear considerably
+more consistent in their timing than others, and different
+transitions exhibit different degrees of variability.
+
+We therefore extend Model 2 by introducing a second
+hierarchical regression for the residual standard deviation.
+
+\[
+\begin{aligned}
+y_{iak} &\sim \mathcal N(\mu_{ik},\sigma_{ik}^2),\\
+\mu_{ik} &= \alpha+\delta_k+b_i+u_{ik},\\
+\log\sigma_{ik} &= \gamma_0+\gamma_k+v_i.
+\end{aligned}
+\]
+
+The participant-level effects follow
+
+\[
+\begin{aligned}
+b_i &\sim \mathcal N(0,\tau_\mu^2),\\
+u_{ik} &\sim \mathcal N(0,\tau_{u,k}^2),\\
+v_i &\sim \mathcal N(0,\tau_\sigma^2).
+\end{aligned}
+\]
+
+Here, $i$ indexes participants, $a$ indexes attempts,
+and $k$ indexes the five letter transitions.
+
+## Mean parameters
+
+The mean structure is unchanged from Model 2:
+
+- $\alpha$: Population mean log interval for the reference
+  transition (`a -> c`).
+- $\delta_k$: Population mean timing offset for transition $k$.
+- $b_i$: Participant $i$'s deviation in overall mean timing.
+- $u_{ik}$: Participant $i$'s additional deviation for
+  transition $k$.
+
+The parameters $\tau_\mu$ and $\tau_{u,k}$ govern the
+between-participant variation in these mean effects.
+
+## Residual standard deviation parameters
+
+Model 3 introduces three new types of parameters:
+
+- $\gamma_0$: Population baseline **log residual SD** for
+  the reference transition (`a -> c`).
+- $\gamma_k$: Population offset in **log residual SD**
+  for transition $k$, relative to the reference transition.
+  This allows some transitions to exhibit greater
+  residual variability than others.
+- $v_i$: Participant $i$'s deviation in **log residual SD**.
+  This allows some participants to type more consistently
+  than others, even after accounting for their expected
+  transition timings.
+
+
+The intuition is that $\gamma_0$ will determine the general level of residual variability, while $\gamma_k$ will be more influential when differences in consistency are primarily associated with particular transitions (population level parameter). Conversely, $v_i$ will be more influential when some participants are consistently more or less variable across all five transitions (individual level parameter). 
+
+
+
+
+We use `a -> c` as the reference transition, setting
+$\delta_1=\gamma_1=u_{i1}=0$.
+
+## Interpretation
+
+Model 3 therefore introduces partial pooling in two
+distinct parts of the observation distribution:
+
+1. **Mean:** Participants have different expected typing
+   times, both overall and for individual transitions.
+2. **Residual SD:** Participants have different levels of
+   timing consistency, while transitions may also differ
+   in their baseline variability.
+
+<!-- Importantly, the current scale model contains one
+participant-specific effect $v_i$ shared across all five
+transitions. It does not yet allow separate participant-
+by-transition deviations in residual SD. -->
+
+The purpose of this extension is to test whether
+heterogeneous residual variability can explain the
+posterior predictive discrepancies remaining under Model 2.
+
+
+# Fit Model 3
+
+```{r model-3-fit}
+library(brms)
+library(dplyr)
+library(tidyr)
+library(posterior)
+library(bayesplot)
+library(ggplot2)
+library(knitr)
+
+# --------------------------------------------------
+# 1. Data preparation
+# --------------------------------------------------
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+output_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/model_3_fit"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+data <- read.csv(input_path)
+
+long_data <- data %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_data$participant_id) == 85,
+  nlevels(long_data$transition) == 5
+)
+
+# --------------------------------------------------
+# 2. Distributional model
+# --------------------------------------------------
+
+formula_m3 <- bf(
+  # Mean hierarchy
+  log_pp ~ 0 + Intercept + transition +
+    (1 + transition || participant_id),
+
+  # Log residual SD hierarchy
+  sigma ~ 0 + Intercept + transition +
+    (1 | participant_id)
+)
+
+# --------------------------------------------------
+# 3. Priors
+# --------------------------------------------------
+
+# This initial exploratory fit uses independent
+# regularizing priors on hierarchy scales.
+#
+# The Beta(1,1) allocation prior from Model 2
+# cannot be copied unchanged because sigma now
+# varies across participants and transitions.
+
+priors_m3 <- c(
+
+  # Mean: population intercept
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b",
+    coef = "Intercept"
+  ),
+
+  # Mean: population transition effects
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+
+  # Mean: participant random-effect SDs
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd",
+    group = "participant_id"
+  ),
+
+  # Log sigma: population intercept gamma_0
+  # Centered at log(0.5), with a broad prior
+  set_prior(
+    "normal(-0.693147, 0.45)",
+    class = "b",
+    coef = "Intercept",
+    dpar = "sigma"
+  ),
+
+  # Log sigma: transition offsets gamma_k
+  set_prior(
+    "normal(0, 0.3)",
+    class = "b",
+    dpar = "sigma"
+  ),
+
+  # Log sigma: between-participant SD tau_sigma
+  set_prior(
+    "normal(0, 0.3)",
+    class = "sd",
+    group = "participant_id",
+    dpar = "sigma"
+  )
+)
+
+# Verify that brms recognizes the distributional
+# parameters and their priors before sampling.
+
+print(get_prior(
+  formula_m3,
+  data = long_data,
+  family = gaussian()
+))
+
+print(priors_m3)
+
+# --------------------------------------------------
+# 4. Fit model, caching the result
+# --------------------------------------------------
+
+fit_m3 <- brm(
+  formula = formula_m3,
+  data = long_data,
+  family = gaussian(),
+  prior = priors_m3,
+
+  chains = 4,
+  cores = 4,
+  iter = 4000,
+  warmup = 2000,
+  seed = 20261127,
+
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+
+  file = file.path(
+    output_dir,
+    "model_3_distributional_v1"
+  ),
+  file_refit = "on_change",
+  refresh = 100
+)
+
+# --------------------------------------------------
+# 5. Posterior summary
+# --------------------------------------------------
+
+print(summary(fit_m3))
+
+# --------------------------------------------------
+# 6. MCMC diagnostics
+# --------------------------------------------------
+
+diag_m3 <- posterior::summarise_draws(
+  posterior::as_draws_array(fit_m3),
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+print(
+  diag_m3 %>%
+    arrange(ess_bulk) %>%
+    head(20)
+)
+
+np_m3 <- brms::nuts_params(fit_m3)
+
+cat(
+  "Divergent transitions:",
+  sum(np_m3$Value[np_m3$Parameter == "divergent__"]),
+  "\n"
+)
+```
+
+# Posterior predictive checks
+
+## Transition-specific distributions
+
+```{r model-3-ppc, fig.width=10, fig.height=6}
+set.seed(20261127)
+
+yrep_m3 <- posterior_predict(
+  fit_m3,
+  ndraws = 100
+)
+
+p_m3 <- ppc_dens_overlay_grouped(
+  y = exp(long_data$log_pp),
+  yrep = exp(yrep_m3),
+  group = long_data$transition
+)
+
+print(
+  p_m3 +
+    coord_cartesian(xlim = c(0, 750)) +
+    labs(
+      x = "Press-to-press interval (ms)",
+      y = "Density"
+    )
+)
+```
+
+## Participant-level fast/slow consistency
+
+We examine the `i -> o` transition using the same 110 ms
+threshold as in our Model 2 diagnostics. For each participant,
+we classify their observed intervals into three categories:
+
+- **Always slow:** All observed intervals are at least 110 ms
+  (no fast intervals).
+- **Mixed:** Some intervals are below 110 ms, while others
+  are at least 110 ms.
+- **Always fast:** All observed intervals are below 110 ms.
+
+```{r model-3-fast-slow-check}
+idx4 <- which(
+  long_data$transition == "log_pp_4"
+)
+
+participant_positions <- split(
+  seq_along(idx4),
+  long_data$participant_id[idx4],
+  drop = TRUE
+)
+
+fast_prop <- function(log_intervals) {
+  vapply(
+    participant_positions,
+    function(j) mean(exp(log_intervals[j]) < 110),
+    numeric(1)
+  )
+}
+
+
+fast_counts <- function(p) {
+  c(
+    always_slow = sum(p == 0),
+    mixed = sum(p > 0 & p < 1),
+    always_fast = sum(p == 1)
+  )
+}
+
+# Observed counts
+obs_prop <- fast_prop(
+  long_data$log_pp[idx4]
+)
+
+obs_counts <- fast_counts(obs_prop)
+
+# Posterior predictive counts
+rep_counts <- t(
+  apply(
+    yrep_m3[, idx4, drop = FALSE],
+    1,
+    function(x) fast_counts(fast_prop(x))
+  )
+)
+
+comparison <- rbind(
+  Observed = obs_counts,
+  `PPC 2.5%` = apply(rep_counts, 2, quantile, .025),
+  `PPC median` = apply(rep_counts, 2, median),
+  `PPC 97.5%` = apply(rep_counts, 2, quantile, .975)
+)
+
+knitr::kable(
+  round(comparison, 1),
+  caption = "Model 3: Participant-level fast/slow consistency"
+)
+```
+
+Model 3 improved the marginal timing distributions but still substantially underpredicted the number of always-slow i → o participants (9 predicted versus 40 observed) and overpredicted mixed participants (69 versus 38), suggesting that it assigns excessive probability to fast intervals for participants whose observed timings are consistently slow.
+
+
+``` {r}
+# ==================================================
+# Model 3: Why are always-slow participants predicted
+# to exhibit fast intervals?
+# ==================================================
+
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+threshold_ms <- 110
+
+# --------------------------------------------------
+# 1. Observed participant-level timing statistics
+# --------------------------------------------------
+
+observed_i4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(pp_ms = exp(log_pp)) %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    observed_mean_ms = mean(pp_ms),
+    observed_median_ms = median(pp_ms),
+    observed_sd_log = sd(log_pp),
+    n_fast = sum(pp_ms < threshold_ms),
+    observed_p_fast = mean(pp_ms < threshold_ms),
+    .groups = "drop"
+  ) %>%
+  arrange(participant_id) %>%
+  mutate(
+    category = case_when(
+      n_fast == 0 ~ "Always slow",
+      n_fast == n ~ "Always fast",
+      TRUE ~ "Mixed"
+    )
+  )
+
+# One prediction row per participant, at i -> o
+newdata_i4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  distinct(participant_id, .keep_all = TRUE) %>%
+  arrange(participant_id)
+
+stopifnot(
+  identical(
+    as.character(observed_i4$participant_id),
+    as.character(newdata_i4$participant_id)
+  )
+)
+
+# --------------------------------------------------
+# 2. Posterior participant means and residual SDs
+# --------------------------------------------------
+
+# mu is the mean of LOG interval (not mean milliseconds)
+mu_draws <- brms::posterior_linpred(
+  fit_m3,
+  newdata = newdata_i4,
+  dpar = "mu",
+  transform = TRUE,
+  re_formula = NULL
+)
+
+# sigma is the residual SD on the LOG interval scale
+# transform=TRUE applies exp() to the log-SD predictor
+sigma_draws <- brms::posterior_linpred(
+  fit_m3,
+  newdata = newdata_i4,
+  dpar = "sigma",
+  transform = TRUE,
+  re_formula = NULL
+)
+
+stopifnot(
+  identical(dim(mu_draws), dim(sigma_draws)),
+  ncol(mu_draws) == nrow(observed_i4)
+)
+
+# Conditional median and mean in milliseconds:
+# log interval is Gaussian, so milliseconds are lognormal
+median_ms_draws <- exp(mu_draws)
+mean_ms_draws <- exp(mu_draws + 0.5 * sigma_draws^2)
+
+# --------------------------------------------------
+# 3. Posterior probability of fast timing
+# --------------------------------------------------
+
+# For each posterior draw and participant:
+# p_i = P(log PP < log(110) | mu_i4, sigma_i4)
+
+p_fast_draws <- matrix(
+  pnorm(
+    q = log(threshold_ms),
+    mean = as.vector(mu_draws),
+    sd = as.vector(sigma_draws)
+  ),
+  nrow = nrow(mu_draws),
+  ncol = ncol(mu_draws)
+)
+
+# Probability of observing zero fast intervals across
+# that participant's n recorded attempts.
+# Assumes conditional independence across attempts.
+
+p_zero_draws <- exp(
+  sweep(
+    log1p(-p_fast_draws),
+    2,
+    observed_i4$n,
+    "*"
+  )
+)
+
+# --------------------------------------------------
+# 4. Summarize posterior uncertainty by participant
+# --------------------------------------------------
+
+q_col <- function(x, p) {
+  apply(x, 2, quantile, probs = p)
+}
+
+results_i4 <- observed_i4 %>%
+  mutate(
+    model_median_ms = apply(median_ms_draws, 2, median),
+    model_mean_ms = apply(mean_ms_draws, 2, median),
+
+    mu_log_median = apply(mu_draws, 2, median),
+    sigma_log_median = apply(sigma_draws, 2, median),
+    sigma_log_lo = q_col(sigma_draws, 0.025),
+    sigma_log_hi = q_col(sigma_draws, 0.975),
+
+    p_fast_mean = colMeans(p_fast_draws),
+    p_fast_median = apply(p_fast_draws, 2, median),
+    p_fast_lo = q_col(p_fast_draws, 0.025),
+    p_fast_hi = q_col(p_fast_draws, 0.975),
+
+    # Posterior predictive probability of zero
+    # fast intervals over n attempts
+    p_zero_fast = colMeans(p_zero_draws)
+  )
+
+# --------------------------------------------------
+# 5. Focus on the 40 observed always-slow participants
+# --------------------------------------------------
+
+slow_i4 <- results_i4 %>%
+  filter(category == "Always slow") %>%
+  arrange(desc(p_fast_mean))
+
+cat("Observed always-slow participants:", nrow(slow_i4), "\n")
+cat(
+  "Model expected always-slow participants (all 85):",
+  round(sum(results_i4$p_zero_fast), 1),
+  "\n"
+)
+
+
+# Keep the 15 most problematic always-slow participants
+top_slow <- slow_i4 %>% head(15)
+
+# Table 1: Participant timing and variability
+top_slow %>%
+  transmute(
+    ID = participant_id,
+    Attempts = n,
+    `Observed median` = round(observed_median_ms, 1),
+    `Fitted median` = round(model_median_ms, 1),
+    `Residual SD` = round(sigma_log_median, 3)
+  ) %>%
+  knitr::kable(
+    format = "latex",
+    booktabs = TRUE,
+    caption = "Observed versus fitted i-to-o timing (ms), with residual SD on the log scale."
+  )
+
+# Table 2: Predicted fast probabilities
+top_slow %>%
+  transmute(
+    ID = participant_id,
+    `P(fast)` = round(p_fast_mean, 3),
+    `Lower 95%` = round(p_fast_lo, 3),
+    `Upper 95%` = round(p_fast_hi, 3),
+    `P(no fast)` = ifelse(
+      p_zero_fast < 0.001,
+      "<0.001",
+      sprintf("%.3f", p_zero_fast)
+    )
+  ) %>%
+  knitr::kable(
+    format = "latex",
+    booktabs = TRUE,
+    caption = "Predicted fast probabilities and probability of observing no fast intervals."
+  )
+
+
+# --------------------------------------------------
+# 6. Plot fast probabilities with credible intervals
+# --------------------------------------------------
+
+ggplot(
+  slow_i4,
+  aes(
+    x = reorder(as.character(participant_id), p_fast_median),
+    y = p_fast_median
+  )
+) +
+  geom_errorbar(
+    aes(ymin = p_fast_lo, ymax = p_fast_hi),
+    width = 0.2,
+    alpha = 0.65
+  ) +
+  geom_point(size = 1.8) +
+  coord_flip() +
+  labs(
+    title = "Model 3: Predicted fast probabilities",
+    subtitle = "Participants with no observed i -> o interval below 110 ms",
+    x = "Participant ID",
+    y = "P(i -> o interval < 110 ms)"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------
+# 7. Compare observed and fitted conditional medians
+# --------------------------------------------------
+
+ggplot(
+  results_i4,
+  aes(
+    x = observed_median_ms,
+    y = model_median_ms,
+    color = category
+  )
+) +
+  geom_point(size = 2, alpha = 0.75) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Observed versus fitted median i -> o timing",
+    x = "Observed participant median (ms)",
+    y = "Model 3 fitted conditional median (ms)",
+    color = "Observed category"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------
+# 8. Save full participant diagnostic table
+# --------------------------------------------------
+
+write.csv(
+  results_i4,
+  file.path(output_dir, "model3_i_to_o_diagnostics.csv"),
+  row.names = FALSE
+)
+```
+
+
+## Lower-tail diagnostic: Observed versus predicted 5th percentiles
+
+We examine whether Model 3 assigns excessive probability to unusually
+short `i -> o` intervals. For each participant, we compare the observed
+5th percentile against the distribution of 5th percentiles generated
+from posterior predictive datasets of the same sample size.
+
+```{r model-3-lower-tail, fig.width=8, fig.height=6}
+library(dplyr)
+library(ggplot2)
+library(knitr)
+
+set.seed(20261129)
+
+# --------------------------------------------------
+# 1. Select the i -> o transition
+# --------------------------------------------------
+
+dat_i4 <- long_data %>%
+  filter(transition == "log_pp_4") %>%
+  mutate(pp_ms = exp(log_pp))
+
+participant_idx <- split(
+  seq_len(nrow(dat_i4)),
+  as.character(dat_i4$participant_id)
+)
+
+# --------------------------------------------------
+# 2. Observed 5th percentile for each participant
+# --------------------------------------------------
+
+obs_q05 <- vapply(
+  participant_idx,
+  function(j) unname(quantile(dat_i4$pp_ms[j], 0.05)),
+  numeric(1)
+)
+
+n_attempts <- lengths(participant_idx)
+
+n_fast <- vapply(
+  participant_idx,
+  function(j) sum(dat_i4$pp_ms[j] < 110),
+  numeric(1)
+)
+
+category <- ifelse(
+  n_fast == 0, "Always slow",
+  ifelse(n_fast == n_attempts, "Always fast", "Mixed")
+)
+
+# --------------------------------------------------
+# 3. Posterior predictive samples
+# --------------------------------------------------
+
+# Generate new observations for the same participants
+# and the same number of attempts.
+#
+# Each row is a posterior draw; each column corresponds
+# to an observed i -> o interval.
+#
+# Values are on the log-millisecond scale.
+
+yrep_i4 <- posterior_predict(
+  fit_m3,
+  newdata = dat_i4,
+  ndraws = 500,
+  re_formula = NULL
+)
+
+# --------------------------------------------------
+# 4. Replicated participant-level 5th percentiles
+# --------------------------------------------------
+
+# For each posterior predictive draw, calculate the
+# empirical 5th percentile separately for each participant.
+#
+# This includes both posterior parameter uncertainty
+# and finite-sample variation.
+
+rep_q05 <- vapply(
+  participant_idx,
+  function(j) {
+    apply(
+      exp(yrep_i4[, j, drop = FALSE]),
+      1,
+      quantile,
+      probs = 0.05,
+      names = FALSE
+    )
+  },
+  numeric(nrow(yrep_i4))
+)
+
+# Matrix: posterior draws x participants
+stopifnot(ncol(rep_q05) == length(participant_idx))
+
+# --------------------------------------------------
+# 5. Summarize discrepancies
+# --------------------------------------------------
+
+results_q05 <- data.frame(
+  participant_id = names(participant_idx),
+  n = as.integer(n_attempts),
+  category = category,
+
+  observed_q05 = as.numeric(obs_q05),
+
+  predicted_q05 = apply(rep_q05, 2, median),
+  predicted_lo = apply(rep_q05, 2, quantile, 0.025),
+  predicted_hi = apply(rep_q05, 2, quantile, 0.975)
+) %>%
+  mutate(
+    discrepancy = observed_q05 - predicted_q05,
+
+    # Observed 5th percentile is higher than nearly
+    # all predicted 5th percentiles:
+    # model predicts excessively short lower-tail timings.
+    too_fast = observed_q05 > predicted_hi,
+
+    # Opposite direction
+    too_slow = observed_q05 < predicted_lo
+  )
+
+cat("\nParticipants by category:\n")
+print(table(results_q05$category))
+
+cat("\nObserved 5th percentiles above PPC 97.5% bound:\n")
+print(table(results_q05$category, results_q05$too_fast))
+
+cat("\nObserved 5th percentiles below PPC 2.5% bound:\n")
+print(table(results_q05$category, results_q05$too_slow))
+
+# --------------------------------------------------
+# 6. Plot observed versus predicted 5th percentiles
+# --------------------------------------------------
+
+ggplot(
+  results_q05,
+  aes(
+    x = observed_q05,
+    y = predicted_q05,
+    color = category
+  )
+) +
+  geom_errorbar(
+    aes(ymin = predicted_lo, ymax = predicted_hi),
+    width = 0,
+    alpha = 0.3
+  ) +
+  geom_point(size = 2, alpha = 0.8) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Observed vs predicted 5th percentile: i -> o",
+    subtitle = "Intervals show 95% posterior predictive ranges",
+    x = "Observed participant 5th percentile (ms)",
+    y = "Predicted participant 5th percentile (ms)",
+    color = "Observed category"
+  ) +
+  theme_minimal()
+
+# --------------------------------------------------
+# 7. Examine the 40 always-slow participants
+# --------------------------------------------------
+
+slow_q05 <- results_q05 %>%
+  filter(category == "Always slow") %>%
+  arrange(desc(discrepancy))
+
+slow_q05 %>%
+  select(
+    participant_id,
+    n,
+    observed_q05,
+    predicted_q05,
+    predicted_lo,
+    predicted_hi,
+    discrepancy,
+    too_fast
+  ) %>%
+  head(15) %>%
+  knitr::kable(
+    digits = 2,
+    caption = paste(
+      "Always-slow participants with the largest",
+      "observed-minus-predicted 5th-percentile discrepancies"
+    )
+  )
+f
+# --------------------------------------------------
+# 8. Save results
+# --------------------------------------------------
+
+write.csv(
+  results_q05,
+  "model3_i_to_o_lower_tail.csv",
+  row.names = FALSE
+)
+```
+
+- Discrete mixture model at the level of individual participants ()
+
+- DMM at the level of sequences ()
+
+- DMM at the level of individual keystrokes (quick vs slow intervals i.i.d)
+
+- Hidden markov model (series of fast keystrokes and series of slow keystroke, for every keystroke there is an equal probabiliy of switching the other pattern slow to fast fast to slow.)
+
+- Hidden semi markov models?
+
+- Graphical exploration? (group = session?)
+
+- residuals are also bimodal? 
+
+
+- Very rough outline of the graphical explorations, the idea is to breakdown the data at each of the levels highlighted above without committing ourselves to DMMs. 
+- ggplot(<data>, aes(x = interval)
++geom-density()
++geom-density(aes(group = id)))
++facet(~id)?

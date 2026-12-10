@@ -1,0 +1,311 @@
+---
+title: "Model fitting: Keystroke Hierarchical Model"
+author: "Tony"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    number_sections: true
+---
+
+
+```{r baseline-beta-variance-prior}
+library(brms)
+library(dplyr)
+library(tidyr)
+library(posterior)
+
+# ==================================================
+# 1. Choose prior specification
+# ==================================================
+
+beta_shape <- 1  # 1 = Beta(1,1); 2 = Beta(2,2)
+
+# "baseline_matched":
+# Keep the same total-SD prior implied by our
+# original independent half-normal(0, 0.5) priors.
+#
+# "prior_study":
+# Reproduce our earlier prior-predictive approach:
+# Half-normal prior on S, calibrated to the median S
+# from independent half-t(3, 0.5) priors.
+
+S_prior_type <- "baseline_matched"
+
+stopifnot(
+  beta_shape %in% c(1, 2),
+  S_prior_type %in% c("baseline_matched", "prior_study")
+)
+
+# ==================================================
+# 2. Prepare data
+# ==================================================
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+output_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/beta_prior_fit"
+
+dir.create(
+  output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+data_beta <- read.csv(input_path)
+
+long_beta <- data_beta %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(
+      transition,
+      levels = paste0("log_pp_", 1:5)
+    )
+  ) %>%
+  filter(is.finite(log_pp))
+
+stopifnot(
+  nlevels(long_beta$transition) == 5,
+  !anyNA(long_beta$participant_id)
+)
+
+# ==================================================
+# 3. Original baseline model
+# ==================================================
+
+formula_beta <- bf(
+  log_pp ~ 0 + Intercept + transition +
+    (1 | participant_id)
+)
+
+# ==================================================
+# 4. Construct the joint prior on S and rho
+# ==================================================
+
+# In generated Stan code for this brms formula:
+#   sd_1[1] = tau_mu
+#   sigma   = residual SD
+
+rho_expr <- paste0(
+  "(square(sd_1[1]) / ",
+  "(square(sd_1[1]) + square(sigma)))"
+)
+
+S_expr <- paste0(
+  "sqrt(square(sd_1[1]) + square(sigma))"
+)
+
+# The independent half-normal(0,0.5) priors imply:
+#   rho ~ Beta(0.5,0.5)
+#   S   ~ Rayleigh(0.5)
+#
+# Replace the implied rho prior with Beta(a,a).
+
+prior_correction <- sprintf(
+  "target += beta_lpdf(%s | %d, %d) - beta_lpdf(%s | 0.5, 0.5)",
+  rho_expr,
+  beta_shape,
+  beta_shape,
+  rho_expr
+)
+
+# Optional: also replace the implied Rayleigh prior
+# on S with the calibrated half-normal prior used
+# in our earlier prior-predictive investigation.
+
+if (S_prior_type == "prior_study") {
+
+  set.seed(20261126)
+  n_cal <- 200000
+
+  tau_ref <- abs(0.5 * rt(n_cal, df = 3))
+  sig_ref <- abs(0.5 * rt(n_cal, df = 3))
+
+  S_ref <- sqrt(tau_ref^2 + sig_ref^2)
+
+  S_scale <- median(S_ref) / qnorm(0.75)
+
+  prior_correction <- paste0(
+    prior_correction,
+    sprintf(
+      " + normal_lpdf(%s | 0, %.12f) - rayleigh_lpdf(%s | 0.5)",
+      S_expr,
+      S_scale,
+      S_expr
+    )
+  )
+}
+
+prior_correction <- paste0(
+  prior_correction,
+  ";"
+)
+
+# ==================================================
+# 5. Full prior specification
+# ==================================================
+
+priors_beta <- c(
+
+  # Population intercept
+  set_prior(
+    "normal(5.2, 0.35)",
+    class = "b",
+    coef = "Intercept"
+  ),
+
+  # Population transition effects
+  set_prior(
+    "normal(0, 0.35)",
+    class = "b"
+  ),
+
+  # Base priors on positive SDs
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sd",
+    group = "participant_id"
+  ),
+
+  set_prior(
+    "normal(0, 0.5)",
+    class = "sigma"
+  ),
+
+  # Adjust their joint density to achieve
+  # the desired S and rho priors
+  set_prior(
+    prior_correction,
+    check = FALSE
+  )
+)
+
+# Check that custom Beta prior enters Stan code
+code_beta <- stancode(
+  formula_beta,
+  data = long_beta,
+  family = gaussian(),
+  prior = priors_beta
+)
+
+stopifnot(
+  grepl("beta_lpdf", code_beta, fixed = TRUE),
+  grepl("sd_1[1]", code_beta, fixed = TRUE)
+)
+
+# ==================================================
+# 6. Fit and cache
+# ==================================================
+
+fit_path <- file.path(
+  output_dir,
+  paste0(
+    "baseline_beta_", beta_shape, "_", beta_shape,
+    "_S_", S_prior_type
+  )
+)
+
+fit_beta <- brm(
+  formula = formula_beta,
+  data = long_beta,
+  family = gaussian(),
+  prior = priors_beta,
+
+  chains = 4,
+  cores = 4,
+  iter = 4000,
+  warmup = 2000,
+  seed = 20261126,
+
+  control = list(
+    adapt_delta = 0.95,
+    max_treedepth = 12
+  ),
+
+  file = fit_path,
+  file_refit = "on_change",
+  refresh = 100
+)
+
+# ==================================================
+# 7. Posterior summary and diagnostics
+# ==================================================
+
+print(summary(fit_beta))
+
+d_beta <- posterior::summarise_draws(
+  posterior::as_draws_array(fit_beta),
+  "rhat",
+  "ess_bulk",
+  "ess_tail"
+)
+
+print(
+  d_beta %>%
+    arrange(ess_bulk) %>%
+    head(15)
+)
+
+np_beta <- brms::nuts_params(fit_beta)
+
+cat(
+  "Divergent transitions:",
+  sum(np_beta$Value[np_beta$Parameter == "divergent__"]),
+  "\n"
+)
+
+# ==================================================
+# 8. Posterior variance allocation
+# ==================================================
+
+post_beta <- posterior::as_draws_df(fit_beta)
+
+tau <- post_beta[["sd_participant_id__Intercept"]]
+sigma <- post_beta[["sigma"]]
+
+rho <- tau^2 / (tau^2 + sigma^2)
+S <- sqrt(tau^2 + sigma^2)
+
+cat("\nBeta prior:", beta_shape, beta_shape, "\n")
+cat("Total SD prior:", S_prior_type, "\n")
+
+cat("\nPosterior variance share rho:\n")
+print(quantile(rho, c(0.025, 0.5, 0.975)))
+
+cat("\nPosterior total SD S:\n")
+print(quantile(S, c(0.025, 0.5, 0.975)))
+
+# Plot posterior rho against prior density
+plot(
+  density(rho, from = 0, to = 1),
+  main = paste0(
+    "Posterior rho under Beta(",
+    beta_shape, ",", beta_shape, ") prior"
+  ),
+  xlab = "Between-participant variance share",
+  xlim = c(0, 1),
+  lwd = 2
+)
+
+curve(
+  dbeta(x, beta_shape, beta_shape),
+  from = 0.001,
+  to = 0.999,
+  add = TRUE,
+  col = "red",
+  lty = 2,
+  lwd = 2
+)
+
+legend(
+  "topright",
+  legend = c("Posterior", "Prior"),
+  col = c("black", "red"),
+  lty = c(1, 2),
+  bty = "n"
+)
+```

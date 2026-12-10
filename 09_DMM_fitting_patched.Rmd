@@ -1,0 +1,1527 @@
+---
+title: "Discrete mixture model fitting"
+author: "Tony"
+date: "2026-11-30"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    fig_caption: true
+geometry: margin=0.85in
+fontsize: 10pt
+---
+
+# Data import
+
+```{r}
+
+
+library(dplyr)
+library(ggplot2)
+library(rstan)
+
+rstan_options(auto_write = TRUE)
+options(mc.cores = 4)
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+out_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/mixture_i4_fit"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+action <- read.csv(input_path) %>%
+  filter(if_all(all_of(paste0("log_pp_", 1:5)), is.finite)) %>%
+  mutate(participant_id = factor(participant_id))
+
+person_data <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    ybar = mean(log_pp_4),
+    within_ss = sum((log_pp_4 - mean(log_pp_4))^2),
+    observed_fast = sum(exp(log_pp_4) < 110),
+    .groups = "drop"
+  ) %>%
+  arrange(participant_id)
+
+stan_data <- list(
+  N_person = nrow(person_data),
+  n = as.integer(person_data$n),
+  ybar = as.numeric(person_data$ybar),
+  within_ss = as.numeric(person_data$within_ss),
+  threshold_ms = 110
+)
+
+cat("Participants:", stan_data$N_person, "\n")
+cat("Attempts:", sum(stan_data$n), "\n")
+cat("Observed always slow:",
+    sum(person_data$observed_fast == 0), "\n")
+
+```
+
+# Specifying the model
+
+https://mc-stan.org/docs/stan-users-guide/finite-mixtures.html?utm_source=chatgpt.com
+
+```{r}
+
+# ============================================================
+# Participant-level two-component Gaussian mixture
+# Transition 4: i -> o
+# ============================================================
+
+library(rstan)
+
+out_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/mixture_i4_fit"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# RAW STRING: Stan code will NOT be interpreted as R code
+stan_code <- r"-(
+
+data {
+  int<lower=1> N_person;
+  array[N_person] int<lower=1> n;
+  vector[N_person] ybar;
+  vector<lower=0>[N_person] within_ss;
+  real<lower=0> threshold_ms;
+}
+
+parameters {
+  real m;
+  real<lower=0> delta;
+  real<lower=0> tau;
+  real<lower=0> sigma;
+  real<lower=0, upper=1> pi_fast;
+}
+
+transformed parameters {
+  real mu_fast = m - delta / 2;
+  real mu_slow = m + delta / 2;
+}
+
+model {
+
+  // Baseline priors
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+  tau ~ normal(0, 0.30);
+  sigma ~ lognormal(log(0.35), 0.45);
+  pi_fast ~ beta(2, 2);
+
+  // Marginal likelihood: one mixture per participant
+  for (i in 1:N_person) {
+
+    real sd_ybar;
+
+    sd_ybar = sqrt(
+      square(tau) + square(sigma) / n[i]
+    );
+
+    target += log_mix(
+      pi_fast,
+      normal_lpdf(ybar[i] | mu_fast, sd_ybar),
+      normal_lpdf(ybar[i] | mu_slow, sd_ybar)
+    );
+
+    // Within-participant variation
+    // Omit constants independent of parameters
+    target += -(n[i] - 1) * log(sigma)
+              - 0.5 * within_ss[i] / square(sigma);
+  }
+}
+
+generated quantities {
+
+  vector<lower=0, upper=1>[N_person] p_fast_class;
+  vector[N_person] theta_draw;
+  vector<lower=0, upper=1>[N_person] p_fast_interval;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+
+  for (i in 1:N_person) {
+
+    real sd_ybar;
+    real lp_fast;
+    real lp_slow;
+    real theta_var;
+    real theta_mean;
+    int z_fast;
+    int n_fast_rep;
+
+    sd_ybar = sqrt(
+      square(tau) + square(sigma) / n[i]
+    );
+
+    // Posterior probability of fast component membership
+    lp_fast = log(pi_fast)
+              + normal_lpdf(ybar[i] | mu_fast, sd_ybar);
+
+    lp_slow = log1m(pi_fast)
+              + normal_lpdf(ybar[i] | mu_slow, sd_ybar);
+
+    p_fast_class[i] = exp(
+      lp_fast - log_sum_exp(lp_fast, lp_slow)
+    );
+
+    // Draw a latent class conditional on observed data
+    z_fast = bernoulli_rng(p_fast_class[i]);
+
+    // Conditional posterior of participant mean
+    theta_var = 1 / (
+      1 / square(tau) + n[i] / square(sigma)
+    );
+
+    if (z_fast == 1) {
+      theta_mean = theta_var * (
+        mu_fast / square(tau)
+        + n[i] * ybar[i] / square(sigma)
+      );
+    } else {
+      theta_mean = theta_var * (
+        mu_slow / square(tau)
+        + n[i] * ybar[i] / square(sigma)
+      );
+    }
+
+    theta_draw[i] = normal_rng(
+      theta_mean, sqrt(theta_var)
+    );
+
+    // Probability of an interval below 110 ms
+    p_fast_interval[i] = Phi(
+      (log(threshold_ms) - theta_draw[i]) / sigma
+    );
+
+    // Replicate the observed attempt count
+    n_fast_rep = binomial_rng(
+      n[i], p_fast_interval[i]
+    );
+
+    if (n_fast_rep == 0) {
+      n_always_slow_rep += 1;
+    } else if (n_fast_rep == n[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+
+)-"
+
+# Write the Stan source code to a separate .stan file
+stan_file <- file.path(
+  out_dir,
+  "participant_i4_mixture_v2.stan"
+)
+
+writeLines(stan_code, stan_file)
+
+cat("Stan file created:", file.exists(stan_file), "\n")
+cat("Number of Stan code lines:", length(readLines(stan_file)), "\n")
+```
+
+# Executing MCMC
+
+```{r}
+
+fit_path <- file.path(
+  out_dir, "participant_i4_mixture_v1_fit.rds"
+)
+
+if (file.exists(fit_path)) {
+
+  cat("Loading existing mixture fit.\n")
+  fit_mix <- readRDS(fit_path)
+
+} else {
+
+  cat("Compiling Stan model...\n")
+  stan_model_mix <- rstan::stan_model(
+    file = stan_file
+  )
+
+  cat("Running MCMC...\n")
+
+  fit_mix <- rstan::sampling(
+    object = stan_model_mix,
+    data = stan_data,
+    chains = 4,
+    iter = 4000,
+    warmup = 2000,
+    cores = 4,
+    seed = 20261203,
+    control = list(
+      adapt_delta = 0.97,
+      max_treedepth = 12
+    ),
+    refresh = 100
+  )
+
+  saveRDS(fit_mix, fit_path)
+}
+
+print(
+  fit_mix,
+  pars = c(
+    "m", "delta", "tau", "sigma", "pi_fast",
+    "mu_fast", "mu_slow"
+  ),
+  probs = c(0.025, 0.5, 0.975)
+)
+
+```
+
+# Convergence check
+
+```{r}
+
+params <- c(
+  "m", "delta", "tau", "sigma",
+  "pi_fast", "mu_fast", "mu_slow"
+)
+
+diagnostics <- summary(
+  fit_mix,
+  pars = params
+)$summary
+
+print(
+  round(
+    diagnostics[, c(
+      "mean", "sd", "2.5%", "50%",
+      "97.5%", "n_eff", "Rhat"
+    )],
+    3
+  )
+)
+
+# Divergences and maximum treedepth
+sampler_params <- rstan::get_sampler_params(
+  fit_mix,
+  inc_warmup = FALSE
+)
+
+n_divergent <- sum(vapply(
+  sampler_params,
+  function(x) sum(x[, "divergent__"]),
+  numeric(1)
+))
+
+n_max_treedepth <- sum(vapply(
+  sampler_params,
+  function(x) sum(x[, "treedepth__"] >= 12),
+  numeric(1)
+))
+
+cat("Divergences:", n_divergent, "\n")
+cat("Transitions at maximum treedepth:",
+    n_max_treedepth, "\n")
+
+# Trace plots of the most important parameters
+rstan::traceplot(
+  fit_mix,
+  pars = c("delta", "tau", "sigma", "pi_fast")
+)
+
+```
+
+# Component summary
+
+```{r}
+
+
+draws <- rstan::extract(
+  fit_mix,
+  pars = c(
+    "m", "delta", "tau", "sigma",
+    "pi_fast", "mu_fast", "mu_slow",
+    "p_fast_class", "p_fast_interval",
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep"
+  )
+)
+
+component_summary <- data.frame(
+  Fast_component_median_ms = exp(median(draws$mu_fast)),
+  Slow_component_median_ms = exp(median(draws$mu_slow)),
+  Median_component_ratio = median(exp(draws$delta)),
+  Fast_component_weight = median(draws$pi_fast),
+  Within_component_SD = median(draws$tau),
+  Residual_SD = median(draws$sigma)
+)
+
+print(round(component_summary, 3))
+
+```
+
+
+# Is the always slow problem addressed
+
+
+```{r}
+
+observed_counts <- c(
+  always_slow = sum(person_data$observed_fast == 0),
+  mixed = sum(
+    person_data$observed_fast > 0 &
+    person_data$observed_fast < person_data$n
+  ),
+  always_fast = sum(
+    person_data$observed_fast == person_data$n
+  )
+)
+
+ppc_summary <- data.frame(
+  Category = names(observed_counts),
+  Observed = as.numeric(observed_counts),
+  Predicted_median = c(
+    median(draws$n_always_slow_rep),
+    median(draws$n_mixed_rep),
+    median(draws$n_always_fast_rep)
+  ),
+  Predicted_lo = c(
+    quantile(draws$n_always_slow_rep, 0.025),
+    quantile(draws$n_mixed_rep, 0.025),
+    quantile(draws$n_always_fast_rep, 0.025)
+  ),
+  Predicted_hi = c(
+    quantile(draws$n_always_slow_rep, 0.975),
+    quantile(draws$n_mixed_rep, 0.975),
+    quantile(draws$n_always_fast_rep, 0.975)
+  )
+)
+
+knitr::kable(
+  ppc_summary,
+  digits = 1,
+  caption = "Observed versus mixture posterior predictive counts"
+)
+
+# Posterior predictive distribution
+ppc_data <- data.frame(
+  n_always_slow = draws$n_always_slow_rep
+)
+
+ggplot(ppc_data, aes(x = n_always_slow)) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = -0.5,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = observed_counts["always_slow"],
+    color = "red",
+    linewidth = 1.1
+  ) +
+  labs(
+    title = "Mixture model: posterior predictive check",
+    subtitle = "Number of consistently slow participants",
+    x = "Number of always-slow participants",
+    y = "Posterior predictive draws",
+    caption = "Red line = observed count of 40"
+  ) +
+  theme_minimal()
+
+```
+
+# Inspect always fast participants
+
+```{r}
+
+participant_results <- person_data %>%
+  mutate(
+    observed_p_fast = observed_fast / n,
+    fitted_p_fast = colMeans(draws$p_fast_interval),
+    fast_component_probability = colMeans(
+      draws$p_fast_class
+    )
+  )
+
+# Show observed always-slow participants
+slow_results <- participant_results %>%
+  filter(observed_fast == 0) %>%
+  arrange(desc(fitted_p_fast))
+
+knitr::kable(
+  head(
+    slow_results %>%
+      select(
+        participant_id, n,
+        observed_p_fast, fitted_p_fast,
+        fast_component_probability
+      ),
+    15
+  ),
+  digits = 3,
+  caption = "Consistently slow participants with the highest fitted fast probabilities"
+)
+
+```
+
+Although DMM Model 1 successfully captured the bimodality in the population distribution of participant mean i → o timings, it still substantially overestimated the probability of fast intervals for consistently slow participants. Its posterior predictive simulations produced approximately 5 always-slow participants, compared with 40 observed. This suggests that modelling population-level bimodality alone is insufficient to capture within-participant timing behavior.
+
+
+# DMM model 2, distinct residual SD for every participant
+
+In model 2, we are going to assume a different residual SD for every participant like in model 3.
+
+
+```{r}
+
+# ============================================================
+# DMM Model 2: participant-level mixture + varying residual SD
+# Transition 4 (i -> o)
+# ============================================================
+
+library(dplyr)
+library(rstan)
+library(ggplot2)
+
+rstan_options(auto_write = TRUE)
+options(mc.cores = 4)
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+
+out_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/mixture_i4_fit"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ------------------------------------------------------------
+# 1. Prepare data
+# ------------------------------------------------------------
+
+action <- read.csv(input_path) %>%
+  filter(if_all(all_of(paste0("log_pp_", 1:5)), is.finite)) %>%
+  mutate(participant_id = factor(participant_id))
+
+person_data <- action %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    ybar = mean(log_pp_4),
+    within_ss = sum((log_pp_4 - mean(log_pp_4))^2),
+    observed_fast = sum(exp(log_pp_4) < 110),
+    .groups = "drop"
+  ) %>%
+  arrange(participant_id)
+
+stan_data <- list(
+  N_person = nrow(person_data),
+  n = as.integer(person_data$n),
+  ybar = as.numeric(person_data$ybar),
+  within_ss = as.numeric(person_data$within_ss),
+  threshold_ms = 110
+)
+
+cat("Participants:", stan_data$N_person, "\n")
+cat("Attempts:", sum(stan_data$n), "\n")
+cat("Always-slow observed:",
+    sum(person_data$observed_fast == 0), "\n")
+
+# ------------------------------------------------------------
+# 2. Stan model
+# ------------------------------------------------------------
+
+stan_code_v3 <- r"-(
+
+data {
+  int<lower=1> N_person;
+  array[N_person] int<lower=1> n;
+  vector[N_person] ybar;
+  vector<lower=0>[N_person] within_ss;
+  real<lower=0> threshold_ms;
+}
+
+parameters {
+  real m;
+  real<lower=0> delta;
+  real<lower=0> tau;
+  real<lower=0, upper=1> pi_fast;
+
+  // Population mean log residual SD
+  real gamma0;
+
+  // Between-participant SD of log residual SD
+  real<lower=0> omega;
+
+  // Non-centered participant effects
+  vector[N_person] sigma_raw;
+}
+
+transformed parameters {
+  real mu_fast = m - delta / 2;
+  real mu_slow = m + delta / 2;
+
+  vector[N_person] log_sigma_i;
+  vector<lower=0>[N_person] sigma_i;
+
+  log_sigma_i = gamma0 + omega * sigma_raw;
+  sigma_i = exp(log_sigma_i);
+}
+
+model {
+
+  // Original mixture priors
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+  tau ~ normal(0, 0.30);
+  pi_fast ~ beta(2, 2);
+
+  // Residual variability hierarchy
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);
+  sigma_raw ~ std_normal();
+
+  for (i in 1:N_person) {
+
+    real sd_ybar;
+
+    sd_ybar = sqrt(
+      square(tau) + square(sigma_i[i]) / n[i]
+    );
+
+    // Marginalize over participant mixture class
+    // and participant-specific mean
+    target += log_mix(
+      pi_fast,
+      normal_lpdf(ybar[i] | mu_fast, sd_ybar),
+      normal_lpdf(ybar[i] | mu_slow, sd_ybar)
+    );
+
+    // Within-participant residual likelihood
+    target += -(n[i] - 1) * log(sigma_i[i])
+              - 0.5 * within_ss[i] /
+                square(sigma_i[i]);
+  }
+}
+
+generated quantities {
+
+  vector<lower=0, upper=1>[N_person] p_fast_class;
+  vector[N_person] theta_draw;
+  vector<lower=0, upper=1>[N_person] p_fast_interval;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+
+  for (i in 1:N_person) {
+
+    real sd_ybar;
+    real lp_fast;
+    real lp_slow;
+
+    real theta_var;
+    real theta_mean;
+
+    int z_fast;
+    int n_fast_rep;
+
+    sd_ybar = sqrt(
+      square(tau) + square(sigma_i[i]) / n[i]
+    );
+
+    // Conditional probability of fast class
+    lp_fast = log(pi_fast)
+              + normal_lpdf(
+                  ybar[i] | mu_fast, sd_ybar
+                );
+
+    lp_slow = log1m(pi_fast)
+              + normal_lpdf(
+                  ybar[i] | mu_slow, sd_ybar
+                );
+
+    p_fast_class[i] = exp(
+      lp_fast - log_sum_exp(lp_fast, lp_slow)
+    );
+
+    z_fast = bernoulli_rng(p_fast_class[i]);
+
+    // Conditional posterior of participant mean
+    theta_var = 1 / (
+      1 / square(tau)
+      + n[i] / square(sigma_i[i])
+    );
+
+    if (z_fast == 1) {
+      theta_mean = theta_var * (
+        mu_fast / square(tau)
+        + n[i] * ybar[i] / square(sigma_i[i])
+      );
+    } else {
+      theta_mean = theta_var * (
+        mu_slow / square(tau)
+        + n[i] * ybar[i] / square(sigma_i[i])
+      );
+    }
+
+    theta_draw[i] = normal_rng(
+      theta_mean, sqrt(theta_var)
+    );
+
+    // Participant-specific fast-interval probability
+    p_fast_interval[i] = Phi(
+      (log(threshold_ms) - theta_draw[i])
+      / sigma_i[i]
+    );
+
+    // Posterior predictive replicated count
+    n_fast_rep = binomial_rng(
+      n[i], p_fast_interval[i]
+    );
+
+    if (n_fast_rep == 0) {
+      n_always_slow_rep += 1;
+    } else if (n_fast_rep == n[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+
+)-"
+
+# ------------------------------------------------------------
+# 3. Write and compile
+# ------------------------------------------------------------
+
+stan_file_v3 <- file.path(
+  out_dir, "participant_i4_mixture_v3.stan"
+)
+
+writeLines(stan_code_v3, stan_file_v3)
+
+# ------------------------------------------------------------
+# 4. MCMC (reuse the saved fit when knitting again)
+# ------------------------------------------------------------
+
+fit_path_v3 <- file.path(
+  out_dir, "participant_i4_mixture_v3_fit.rds"
+)
+
+if (file.exists(fit_path_v3)) {
+  cat("Loading existing DMM Model 2 fit.\n")
+  fit_mix_v3 <- readRDS(fit_path_v3)
+} else {
+  model_v3 <- rstan::stan_model(file = stan_file_v3)
+  fit_mix_v3 <- rstan::sampling(
+    object = model_v3,
+    data = stan_data,
+    chains = 4,
+    iter = 4000,
+    warmup = 2000,
+    cores = 4,
+    seed = 20261204,
+    control = list(
+      adapt_delta = 0.97,
+      max_treedepth = 12
+    ),
+    refresh = 100
+  )
+  saveRDS(fit_mix_v3, fit_path_v3)
+}
+
+# ------------------------------------------------------------
+# 5. Posterior estimates
+# ------------------------------------------------------------
+
+print(
+  fit_mix_v3,
+  pars = c(
+    "m", "delta", "tau", "pi_fast",
+    "gamma0", "omega",
+    "mu_fast", "mu_slow"
+  ),
+  probs = c(0.025, 0.5, 0.975)
+)
+
+# ------------------------------------------------------------
+# 6. MCMC diagnostics
+# ------------------------------------------------------------
+
+sampler_params <- rstan::get_sampler_params(
+  fit_mix_v3,
+  inc_warmup = FALSE
+)
+
+divergences <- sum(vapply(
+  sampler_params,
+  function(x) sum(x[, "divergent__"]),
+  numeric(1)
+))
+
+treedepth_hits <- sum(vapply(
+  sampler_params,
+  function(x) sum(x[, "treedepth__"] >= 12),
+  numeric(1)
+))
+
+cat("Divergences:", divergences, "\n")
+cat("Maximum treedepth hits:", treedepth_hits, "\n")
+
+rstan::traceplot(
+  fit_mix_v3,
+  pars = c(
+    "delta", "tau", "gamma0",
+    "omega", "pi_fast"
+  )
+)
+
+```
+
+
+## Posterior predictive check for DMM model 2
+
+```{r}
+
+# Extract posterior draws
+draws_v3 <- rstan::extract(
+  fit_mix_v3,
+  pars = c(
+    "delta", "tau", "gamma0", "omega",
+    "pi_fast", "mu_fast", "mu_slow",
+    "sigma_i", "p_fast_interval",
+    "n_always_slow_rep",
+    "n_mixed_rep", "n_always_fast_rep"
+  )
+)
+
+observed_counts <- c(
+  always_slow = sum(person_data$observed_fast == 0),
+  mixed = sum(
+    person_data$observed_fast > 0 &
+    person_data$observed_fast < person_data$n
+  ),
+  always_fast = sum(
+    person_data$observed_fast == person_data$n
+  )
+)
+
+predicted <- cbind(
+  always_slow = draws_v3$n_always_slow_rep,
+  mixed = draws_v3$n_mixed_rep,
+  always_fast = draws_v3$n_always_fast_rep
+)
+
+ppc_summary <- data.frame(
+  Category = names(observed_counts),
+  Observed = as.numeric(observed_counts),
+  Predicted_median = apply(predicted, 2, median),
+  Predicted_lo = apply(
+    predicted, 2, quantile, probs = 0.025
+  ),
+  Predicted_hi = apply(
+    predicted, 2, quantile, probs = 0.975
+  )
+)
+
+print(round(ppc_summary[-1], 1))
+print(ppc_summary)
+
+ggplot(
+  data.frame(n_always_slow = draws_v3$n_always_slow_rep),
+  aes(x = n_always_slow)
+) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = -0.5,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = observed_counts["always_slow"],
+    color = "red",
+    linewidth = 1
+  ) +
+  labs(
+    title = "DMM with participant-specific residual SD",
+    subtitle = "Posterior predictive always-slow count",
+    x = "Number of always-slow participants",
+    y = "Posterior predictive draws",
+    caption = "Red line = observed count"
+  ) +
+  theme_minimal()
+
+# Posterior participant-level summaries
+participant_results_v3 <- person_data %>%
+  mutate(
+    fitted_p_fast = colMeans(
+      draws_v3$p_fast_interval
+    ),
+    fitted_sigma = colMeans(
+      draws_v3$sigma_i
+    )
+  )
+
+# Examine consistently slow participants
+participant_results_v3 %>%
+  filter(observed_fast == 0) %>%
+  arrange(desc(fitted_p_fast)) %>%
+  select(
+    participant_id, n, observed_fast,
+    fitted_p_fast, fitted_sigma
+  ) %>%
+  head(15)
+
+```
+
+Allowing participant-specific residual standard deviations substantially improved DMM Model 2's posterior predictive performance, increasing the median predicted number of consistently slow participants from approximately 5 to 25.
+
+# Model ablation study (Lightning round)
+
+We will now change one modelling assumption at a time, compare the results against a common baseline. Then investigate which parameter is causing the apparent discrepancy.
+
+The lightning round has failed to resolve the discrepancy. The skew-normal model has resulted in a slight improvement shifting the median number of always slow participants from 25-31.
+
+
+# Diagnosing problematic participants
+
+Examine the observed and fitted fractions of fast intervals for each participant. The
+participant indexing below is constructed from the data imported in this report,
+so it works when knitting in a fresh R session. In particular, we align the order
+of participants with `person_data`, which defines the ordering in the Stan model.
+
+```{r}
+
+# Construct participant indices locally rather than relying on objects from
+# an earlier interactive R session or an external lightning-round script.
+participant_levels <- as.character(person_data$participant_id)
+
+obs <- action %>%
+  mutate(participant_id = factor(
+    as.character(participant_id),
+    levels = participant_levels
+  )) %>%
+  arrange(participant_id)
+
+pid <- as.integer(obs$participant_id)
+I <- length(participant_levels)
+n_i <- tabulate(pid, nbins = I)
+
+observed_fast_i <- tabulate(
+  pid[obs$log_pp_4 < log(110)],
+  nbins = I
+)
+
+# Verify that the observations, summaries and posterior draws share the
+# exact same participant ordering.
+stopifnot(
+  identical(levels(obs$participant_id), participant_levels),
+  identical(as.integer(person_data$n), as.integer(n_i)),
+  identical(as.integer(person_data$observed_fast),
+            as.integer(observed_fast_i))
+)
+
+observed_counts <- observed_fast_i
+
+# Use the DMM Model 2 fit created/loaded above. No external 'fits' object
+# is required for reproducible knitting.
+p_draws <- rstan::extract(
+  fit_mix_v3,
+  pars = "p_fast_interval"
+)$p_fast_interval
+
+stopifnot(ncol(p_draws) == I)
+
+diagnostic <- data.frame(
+  participant_id = levels(obs$participant_id),
+  n_attempts = tabulate(pid, nbins = I),
+  observed_fast = observed_counts,
+  predicted_fast = colMeans(p_draws) *
+    tabulate(pid, nbins = I)
+) %>%
+  mutate(
+    observed_fraction = observed_fast / n_attempts,
+    predicted_fraction = predicted_fast / n_attempts
+  )
+
+ggplot(
+  diagnostic,
+  aes(x = observed_fraction, y = predicted_fraction)
+) +
+  geom_point(alpha = 0.7) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = "Participant-specific fast probabilities",
+    subtitle = "Baseline DMM 2",
+    x = "Observed fraction of fast intervals",
+    y = "Posterior mean predicted fast probability"
+  ) +
+  theme_minimal()
+
+```
+
+
+
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+# Reuse the fitted DMM Model 2 posterior probabilities
+p_draws <- rstan::extract(
+  fit_mix_v3,
+  pars = "p_fast_interval"
+)$p_fast_interval
+
+# Compute posterior predictive probability that
+# each participant produces zero fast intervals
+p_zero <- sapply(seq_len(I), function(i) {
+  mean((1 - p_draws[, i])^n_i[i])
+})
+
+diagnostic <- data.frame(
+  participant_id = levels(obs$participant_id),
+  n_attempts = n_i,
+  observed_fast = observed_fast_i,
+  fitted_p_fast = colMeans(p_draws),
+  predicted_p_zero = p_zero
+)
+
+# Focus on participants with zero observed fast intervals
+# and at least 25 attempts
+problem_cases <- diagnostic %>%
+  filter(
+    observed_fast == 0,
+    n_attempts >= 25
+  ) %>%
+  arrange(predicted_p_zero)
+
+knitr::kable(
+  head(problem_cases, 20),
+  digits = 4,
+  caption = "Consistently slow participants least compatible with DMM 2"
+)
+
+```
+
+## Most problematic particpants 
+
+We shall investigate participants 33, 11, 57, 4, 60, 13, and 15.
+
+```{r}
+
+
+library(dplyr)
+library(ggplot2)
+
+problem_ids <- c("33", "11", "57", "4", "60", "13", "15")
+
+problem_data <- obs %>%
+  mutate(
+    participant_id = as.character(participant_id),
+    interval_ms = exp(log_pp_4)
+  ) %>%
+  filter(participant_id %in% problem_ids)
+
+# Numerical summary
+problem_summary <- problem_data %>%
+  group_by(participant_id) %>%
+  summarise(
+    n = n(),
+    min_ms = min(interval_ms),
+    q10_ms = quantile(interval_ms, 0.10),
+    median_ms = median(interval_ms),
+    q90_ms = quantile(interval_ms, 0.90),
+    max_ms = max(interval_ms),
+    sd_log = sd(log_pp_4),
+    .groups = "drop"
+  )
+
+knitr::kable(problem_summary, digits = 2)
+
+# Raw timing distributions
+ggplot(problem_data, aes(x = interval_ms)) +
+  geom_histogram(
+    bins = 15,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  geom_vline(
+    xintercept = 110,
+    color = "red",
+    linetype = "dashed"
+  ) +
+  facet_wrap(
+    ~ participant_id,
+    scales = "free_y"
+  ) +
+  scale_x_log10() +
+  labs(
+    title = "Timing distributions for problematic participants",
+    subtitle = "Red line = 110 ms threshold",
+    x = "i -> o interval (ms, log scale)",
+    y = "Number of attempts"
+  ) +
+  theme_minimal()
+
+```
+
+# Discarding the most extreme statistics
+
+```{r}
+
+library(dplyr)
+library(rstan)
+
+# This document creates 'action' and 'stan_file_v3' above.
+# Compile the DMM Model 2 Stan program only if a new fit is needed.
+stopifnot(exists("action"), file.exists(stan_file_v3))
+
+cutoffs <- c(1000, 500)
+trim_fits <- list()
+
+for (cutoff in cutoffs) {
+
+  trim_path <- file.path(
+    out_dir, paste0("dmm2_trim_", cutoff, ".rds")
+  )
+
+  if (file.exists(trim_path)) {
+    cat("Loading existing trimmed fit:", cutoff, "ms\n")
+    trim_fits[[as.character(cutoff)]] <- readRDS(trim_path)
+    next
+  }
+
+  # Avoid compiling the model unless this cutoff requires a new fit.
+  if (!exists("model_v3")) {
+    model_v3 <- rstan::stan_model(file = stan_file_v3)
+  }
+
+  trimmed <- action %>%
+    filter(
+      is.finite(log_pp_4),
+      log_pp_4 <= log(cutoff)
+    )
+
+  person_trim <- trimmed %>%
+    group_by(participant_id) %>%
+    summarise(
+      n = n(),
+      ybar = mean(log_pp_4),
+      within_ss = sum(
+        (log_pp_4 - mean(log_pp_4))^2
+      ),
+      observed_fast = sum(exp(log_pp_4) < 110),
+      .groups = "drop"
+    )
+
+  stan_data_trim <- list(
+    N_person = nrow(person_trim),
+    n = as.integer(person_trim$n),
+    ybar = as.numeric(person_trim$ybar),
+    within_ss = as.numeric(person_trim$within_ss),
+    threshold_ms = 110
+  )
+
+  cat(
+    "\nCutoff:", cutoff,
+    "\nIntervals retained:", nrow(trimmed),
+    "\nParticipants:", nrow(person_trim),
+    "\nAlways slow:",
+    sum(person_trim$observed_fast == 0),
+    "\n"
+  )
+
+  stopifnot(
+    nrow(person_trim) == nrow(person_data)
+  )
+
+  fit <- rstan::sampling(
+    object = model_v3,
+    data = stan_data_trim,
+    chains = 4,
+    iter = 4000,
+    warmup = 2000,
+    cores = 4,
+    seed = 20261204,
+    control = list(
+      adapt_delta = 0.97,
+      max_treedepth = 12
+    )
+  )
+
+  saveRDS(fit, trim_path)
+
+  trim_fits[[as.character(cutoff)]] <- fit
+}
+
+# Compare posterior predictive counts
+for (nm in names(trim_fits)) {
+
+  counts <- rstan::extract(
+    trim_fits[[nm]],
+    pars = "n_always_slow_rep"
+  )$n_always_slow_rep
+
+  cat(
+    "\nCutoff:", nm,
+    "\nPredicted median:", median(counts),
+    "\n95% interval:",
+    quantile(counts, c(0.025, 0.975)),
+    "\n"
+  )
+}
+
+```
+
+Clearly, discarding the extreme observations improved the model predictions by a lot.
+
+
+# Decomposing the improvements
+
+Excluding unusually long intervals changes **two things at once**: each affected
+participant contributes fewer attempts, and refitting the model changes the
+posterior distribution of their fast-interval probability. We decompose the
+change in the *posterior predictive expected number* of always-slow participants
+to assess the relative importance of these mechanisms.
+
+For participant $i$, let $p_i=P(Y_{ia4}<110\,\mathrm{ms})$ be the probability of a
+fast interval, and $n_i$ their number of attempts. Under conditional independence,
+the probability of no fast intervals is $(1-p_i)^{n_i}$. Averaging over posterior
+uncertainty, the expected number of always-slow participants is
+
+$$
+G(\mathcal P,\mathbf n)
+= \sum_{i=1}^{85} E_{\mathcal P}\!\left[(1-p_i)^{n_i}\right],
+$$
+
+where $\mathcal P$ denotes the fitted posterior distribution of participant fast
+probabilities. For each cutoff, we compute three counterfactual scenarios:
+
+1. **A — Original fit, original attempt counts:** $G(\mathcal P_{\mathrm{original}},\mathbf n)$.
+2. **B — Original fit, trimmed attempt counts:** $G(\mathcal P_{\mathrm{original}},\mathbf n')$. We hold the original posterior fixed, isolating the mechanical consequence of fewer attempts.
+3. **C — Trimmed fit, trimmed attempt counts:** $G(\mathcal P_{\mathrm{trim}},\mathbf n')$. We now substitute the posterior obtained after refitting on the trimmed data.
+
+The **sample-size contribution** is $B-A$, while the **refitting contribution**
+is $C-B$. They add exactly to the total change, $C-A$. In this comparison,
+refitting can change participant means, residual SDs, population hyperparameters,
+and posterior uncertainty: it does *not* isolate the contribution of residual SD
+alone. The decomposition is order-dependent, descriptive, and exploratory,
+not a causal attribution or an independent validation. Moreover, the trimmed
+Gaussian fits do not explicitly model selection by the cutoff.
+
+```{r}
+
+library(dplyr)
+library(rstan)
+
+# ------------------------------------------------------------
+# 1. Load existing fits
+# ------------------------------------------------------------
+
+root <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output"
+
+if (!exists("fit_mix_v3")) {
+  fit_mix_v3 <- readRDS(file.path(
+    root, "mixture_i4_fit",
+    "participant_i4_mixture_v3_fit.rds"
+  ))
+}
+
+# Use the trim_fits object if it already exists.
+# Otherwise look in both previously used output folders.
+if (!exists("trim_fits")) trim_fits <- list()
+
+for (cutoff in c("1000", "500")) {
+  if (is.null(trim_fits[[cutoff]])) {
+    candidates <- file.path(
+      root,
+      c("dmm_lightning", "mixture_i4_fit"),
+      paste0("dmm2_trim_", cutoff, ".rds")
+    )
+
+    path <- candidates[file.exists(candidates)]
+
+    if (length(path) == 0) {
+      stop("Cannot find fitted model for cutoff ", cutoff)
+    }
+
+    trim_fits[[cutoff]] <- readRDS(path[1])
+  }
+}
+
+# ------------------------------------------------------------
+# 2. Reconstruct participant attempt counts
+# ------------------------------------------------------------
+
+action_check <- read.csv(file.path(
+  root, "action_attempts.csv"
+)) %>%
+  filter(if_all(
+    all_of(paste0("log_pp_", 1:5)),
+    is.finite
+  )) %>%
+  mutate(participant_id = factor(participant_id))
+
+design <- action_check %>%
+  count(participant_id, name = "n") %>%
+  arrange(participant_id)
+
+ids <- as.character(design$participant_id)
+n_original <- as.integer(design$n)
+
+get_trim_n <- function(cutoff) {
+  kept <- action_check %>%
+    filter(log_pp_4 <= log(cutoff))
+
+  as.integer(table(factor(
+    as.character(kept$participant_id),
+    levels = ids
+  )))
+}
+
+# ------------------------------------------------------------
+# 3. Extract posterior probabilities and residual SDs
+# ------------------------------------------------------------
+
+get_draws <- function(fit) {
+  z <- rstan::extract(
+    fit,
+    pars = c("p_fast_interval", "sigma_i")
+  )
+
+  stopifnot(
+    ncol(z$p_fast_interval) == length(ids),
+    ncol(z$sigma_i) == length(ids)
+  )
+
+  z
+}
+
+original <- get_draws(fit_mix_v3)
+
+# ------------------------------------------------------------
+# 4. Posterior predictive counts under any attempt counts
+# ------------------------------------------------------------
+
+predict_counts <- function(p_draws, n, seed = 123) {
+
+  set.seed(seed)
+
+  ndraw <- nrow(p_draws)
+
+  n_matrix <- matrix(
+    rep(n, each = ndraw),
+    nrow = ndraw
+  )
+
+  # Exact posterior mean of the always-slow count
+  expected <- mean(
+    rowSums((1 - p_draws)^n_matrix)
+  )
+
+  # Simulated posterior predictive distribution
+  simulated <- matrix(
+    rbinom(
+      n = length(p_draws),
+      size = as.vector(n_matrix),
+      prob = as.vector(p_draws)
+    ),
+    nrow = ndraw
+  )
+
+  counts <- rowSums(simulated == 0)
+
+  c(
+    expected = expected,
+    median = median(counts),
+    lo = unname(quantile(counts, 0.025)),
+    hi = unname(quantile(counts, 0.975))
+  )
+}
+
+# ------------------------------------------------------------
+# 5. Compare sample-size effect and refitting effect
+# ------------------------------------------------------------
+
+results <- list()
+sigma_results <- list()
+
+for (cutoff in c(1000, 500)) {
+
+  key <- as.character(cutoff)
+  n_trim <- get_trim_n(cutoff)
+  trimmed <- get_draws(trim_fits[[key]])
+
+  stopifnot(all(n_trim > 0))
+
+  # Original fit, original attempt counts
+  A <- predict_counts(
+    original$p_fast_interval,
+    n_original
+  )
+
+  # Original fit, reduced attempt counts
+  # This isolates the mechanical sample-size effect
+  B <- predict_counts(
+    original$p_fast_interval,
+    n_trim
+  )
+
+  # Trimmed fit, reduced attempt counts
+  # This includes the effect of refitting
+  C <- predict_counts(
+    trimmed$p_fast_interval,
+    n_trim
+  )
+
+  results[[key]] <- data.frame(
+    cutoff_ms = cutoff,
+    observations_removed = sum(n_original - n_trim),
+
+    original_expected = A["expected"],
+    count_only_expected = B["expected"],
+    refitted_expected = C["expected"],
+
+    gain_from_fewer_attempts =
+      B["expected"] - A["expected"],
+
+    gain_from_refitting =
+      C["expected"] - B["expected"],
+
+    original_median = A["median"],
+    count_only_median = B["median"],
+    refitted_median = C["median"],
+    refitted_lo = C["lo"],
+    refitted_hi = C["hi"]
+  )
+
+  # Compare participant-specific residual SDs
+  sigma_before <- apply(original$sigma_i, 2, median)
+  sigma_after <- apply(trimmed$sigma_i, 2, median)
+
+  sigma_results[[key]] <- data.frame(
+    participant_id = ids,
+    removed = n_original - n_trim,
+    sigma_before = sigma_before,
+    sigma_after = sigma_after,
+    change = sigma_after - sigma_before
+  )
+}
+
+comparison <- bind_rows(results)
+
+cat("\n=== DECOMPOSITION OF IMPROVEMENT ===\n")
+print(
+  comparison,
+  row.names = FALSE,
+  digits = 3
+)
+
+# ------------------------------------------------------------
+# 6. Summarize changes in residual SD
+# ------------------------------------------------------------
+
+for (key in names(sigma_results)) {
+
+  x <- sigma_results[[key]]
+
+  cat("\n=== CUTOFF:", key, "ms ===\n")
+
+  cat("Participants with removed observations:",
+      sum(x$removed > 0), "\n")
+
+  cat("Median participant SD before:",
+      round(median(x$sigma_before), 3), "\n")
+
+  cat("Median participant SD after:",
+      round(median(x$sigma_after), 3), "\n")
+
+  cat("Participants with decreased SD:",
+      sum(x$change < 0), "\n")
+
+  affected <- x %>% filter(removed > 0)
+
+  cat("Median SD among affected participants:\n")
+  print(c(
+    Before = median(affected$sigma_before),
+    After = median(affected$sigma_after)
+  ))
+
+  cat("\nLargest reductions in residual SD:\n")
+
+  print(
+    x %>%
+      arrange(change) %>%
+      head(10),
+    row.names = FALSE,
+    digits = 3
+  )
+}
+
+print(
+  comparison[, c(
+    "cutoff_ms",
+    "observations_removed",
+    "original_expected",
+    "count_only_expected",
+    "refitted_expected",
+    "gain_from_fewer_attempts",
+    "gain_from_refitting"
+  )],
+  row.names = FALSE,
+  digits = 3
+)
+
+```
+
+## Interpretation of the decomposition
+
+Using the 1,000 ms cutoff (20 observations removed), the expected count went
+from **25.2** with the original fit to **25.3** with only the attempt counts
+reduced, then to **30.6** after refitting. The corresponding contributions were
+**+0.097** from fewer attempts and **+5.29** from refitting. Under the 500 ms
+cutoff (33 observations removed), the expected count went from **25.2** to
+**25.4** and then **33.5**, with contributions of **+0.152** and **+8.17**.
+Thus, approximately **98% of the improvement under either cutoff** was
+associated with the changed fitted posterior, not the reduced number of
+opportunities to observe a fast interval.
+
+The residual-SD comparisons provide an important clue about this refitting
+effect. Across participants, the median fitted residual SD fell from **0.299**
+to **0.264** at 1,000 ms and **0.228** at 500 ms. For instance, removing one
+extreme interval reduced participant 33's posterior median residual SD from
+**0.813** to **0.155**. This supports the hypothesis that occasional long
+delays inflate Gaussian residual variation and, consequently, short-interval
+tail probabilities. Nevertheless, the refitting component also includes
+changes in means and hyperparameters, and the observed count of 40 remains an
+exploratory diagnostic rather than an independent test of model adequacy.
+
+
+I fitted a two-component Gaussian mixture model to the `i → o` transition, with mixture membership at the participant level. The model identified two fairly distinct components, with median timings around 66 ms and 163 ms, so the apparent between-participant bimodality seems to be represented reasonably well.
+
+However, the model still substantially overpredicted fast intervals for consistently slow participants. Introducing participant-specific residual SDs helped, increasing the posterior predictive always-slow count from roughly 5 to 25, compared with 40 observed.
+
+I then tried several modifications, including skew-normal and Student-t residuals, session effects, and component-specific variability, but none resolved the discrepancy.
+
+
+
+Eventually, I noticed that some participants had extremely long intervals mixed into otherwise fairly concentrated observations. As a diagnostic, I excluded intervals above 1,000 ms and 500 ms and refitted the same model. The expected always-slow count increased from 25.2 to 30.6 and 33.5, respectively.
+
+I also decomposed the improvement into the mechanical effect of fewer attempts and the effect of refitting. Approximately 98% came from refitting, and the participant-specific residual SDs decreased substantially.
+
+My suspicion is that these long intervals are inflating the Gaussian residual variability, causing the model to assign excessive probability to short intervals. I'm wondering whether trimming is defensible here, or whether we should instead model occasional long delays separately from ordinary typing variability.
+
+Implement loss function instead of dichotimizing?
+
+RMSE of my prediction of their speed?
+
+Hierachical discrete mixture model?
+
+Contanmination models?
+
+centered vs non centered parameterization? if we go ahead with a non trivial covariance matrix.22

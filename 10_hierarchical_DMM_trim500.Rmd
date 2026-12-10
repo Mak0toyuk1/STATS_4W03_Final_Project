@@ -1,0 +1,4545 @@
+---
+title: "Hierarchical DMM for the i-to-o Transition"
+subtitle: "Model progression, fitting, and posterior predictive diagnostics"
+author: "Bayesian keystroke modelling project"
+date: "2026-12-05"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+# Research objective and model progression
+
+**Long-term goal.** Build a participant-specific predictive model of the five press-to-press intervals in the fixed password `action`, ultimately to evaluate held-out authentication attempts. This report focuses only on the fourth transition, `i -> o`. It is a **distributional modelling experiment**, not yet an authentication evaluation.
+
+The original exploratory analysis suggested that the pooled `i -> o` distribution had two concentrations, much of which appeared to arise **between** participants. But describing the population distribution and predicting an individual participant's probability of a short interval are different objectives.
+
+| Stage | Main modelling choice | Diagnostic finding |
+|:--|:--|:--|
+| Models 1-3 | Gaussian hierarchical mean/transition effects; Model 3 adds participant-specific residual variability | Model 3 still underpredicted consistently slow participants (posterior predictive median about 9 versus 40 observed) |
+| DMM Model 1 | Two populations of participant means; one latent class per participant; **shared** residual SD | Two separated component locations, but about 5 predicted always-slow participants |
+| DMM Model 2 | Same participant-level DMM, with **participant-specific** residual SD | About 25 predicted always-slow participants |
+| Ablation experiments | Skew-normal, Student-t, session effects, or component-specific residual-SD distribution, one change at a time | No variant removed the substantial discrepancy |
+| Influence analysis | Exclude extreme `i -> o` observations and refit DMM Model 2 | The refitted predictions improved substantially; the SD estimates were sensitive to a few long intervals |
+| **Current model** | Ben's hierarchical **within-participant** DMM, with a 500 ms exclusion rule | Fit, check geometry and posterior predictive performance |
+
+The count of participants with no interval below **110 ms** is an **exploratory, post hoc** model diagnostic. It is not an independently validated measure of authentication performance.
+
+## Why investigate the long intervals?
+
+On the original dataset, excluding observations longer than 1,000 ms removed 20 intervals and increased the expected number of always-slow participants from 25.2 to 30.6. Excluding observations longer than **500 ms** removed 33 intervals and increased it to 33.5. Reusing the original posterior but reducing only the per-person attempt counts changed the expectation by just 0.10 and 0.15, respectively. Thus, about 98% of the observed improvement in this particular decomposition came from **refitting**, not from having fewer attempts.
+
+Under the 500 ms analysis, the population median of individual fitted log-residual SDs decreased from about 0.299 to 0.228. For participant 33, excluding one observation changed the fitted residual SD from about 0.813 to 0.155. These results motivate treating exceptionally long delays as outside our chosen **ordinary-timing** analysis target. They do not establish that delays contain no authentication information.
+
+**Decision:** Retain the original records unchanged; exclude intervals above 500 ms for this exploratory model, following the discussion with Ben. The cutoff was chosen after inspecting these data. Record it transparently and do not claim a fully independent validation using the same observations.
+
+# Current hierarchical DMM
+
+## Model definition
+
+For participant `i`, let `p_i` be the probability of using a *lower-timing* Gaussian component. For retained attempt `a`, denote the log `i -> o` interval by `y_ia`.
+
+\[
+\begin{aligned}
+\operatorname{logit}(p_i) &= \eta_{\mathrm{pop}} + \tau_p z_i, &z_i &\sim N(0,1),\\
+\mu_{L,i} &\sim N(\mu_{L,\mathrm{pop}},\tau_L^2),\\
+\mu_{H,i} &\sim N(\mu_{H,\mathrm{pop}},\tau_H^2),\\
+\log\sigma_i &= \gamma_0 + \omega w_i, &w_i &\sim N(0,1),\\
+\mu_{L,\mathrm{pop}} &= m-\Delta/2, &
+\mu_{H,\mathrm{pop}} &= m+\Delta/2,\quad \Delta>0.
+\end{aligned}
+\]
+
+The participant-level component means are constrained to satisfy `mu_L,i < mu_H,i`. In the current Stan implementation their independent Gaussian hierarchy is **conditioned on that ordering**, including the appropriate normalization term. The ordering prevents ordinary within-person component label switching. The mixture weights and residual-SD effects use non-centered parameterizations; the component means remain centered.
+
+Before accounting for the 500 ms exclusion, the observation density is
+
+\[
+f_i(y)=p_i\,\phi(y;\mu_{L,i},\sigma_i)
+          +(1-p_i)\,\phi(y;\mu_{H,i},\sigma_i).
+\]
+
+For the *retained* observations, where `u = log(500)`, the likelihood uses the normalized, right-truncated mixture:
+
+\[
+f_i(y\mid y\le u)=\frac{f_i(y)}{p_i\Phi((u-\mu_{L,i})/\sigma_i)
+ +(1-p_i)\Phi((u-\mu_{H,i})/\sigma_i)},\qquad y\le u.
+\]
+
+The mixing probability `p_i` is the weight **before selection**. The fitted fraction of retained intervals from the lower component generally differs; the script also extracts `p_low_given_retained` if needed.
+
+**Scope:** We use Ben's **three independent hierarchies**, not the optional multivariate normal covariance model. Relative to the earlier DMM, the mixture now occurs *within a participant's attempts*, and its weights and component locations vary hierarchically between participants.
+
+## Prior choices
+
+| Population parameter | Prior | Interpretation |
+|:--|:--|:--|
+| `m` | Normal(log(120), 0.4) | Broad location of the population component midpoint; exploratory data informed its center |
+| `delta` | Half-Normal(0, 0.65) | Positive separation between population component locations |
+| `tau_low`, `tau_high` | Half-Normal(0, 0.30) each | Participant heterogeneity in the two component means |
+| `eta_pop` | Normal(0, 1.5) | Population logit mixing-weight location |
+| `tau_p` | Half-Normal(0, 1.5) | Between-participant spread of logit mixing weights |
+| `gamma0` | Normal(log(0.35), 0.45) | Median-scale prior for within-participant residual SD |
+| `omega` | Half-Normal(0, 0.40) | Between-participant heterogeneity in log residual SD |
+
+These are provisional regularizing priors. The prior-location choice and the 500 ms exclusion were informed by exploration of the same dataset; the results should be described as exploratory.
+
+# Reproducible implementation
+
+## Setup
+
+This document loads a **saved Stan fit when available**. Running or knitting it again will **not** rerun MCMC unless `refit_model` is set to `TRUE`. Rename the model version/file if changing the likelihood or priors, to prevent accidentally loading an incompatible fit.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = TRUE,
+  fig.width = 9,
+  fig.height = 5,
+  fig.align = "center"
+)
+
+suppressPackageStartupMessages(library(rstan))
+rstan::rstan_options(auto_write = TRUE)
+options(mc.cores = min(4L, parallel::detectCores()))
+
+input_path <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+out_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output/hierarchical_dmm_i4_trim500"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+model_version <- "v1"
+refit_model <- FALSE  # Set TRUE only when intentionally rerunning chains
+cutoff_ms <- 500
+fast_threshold_ms <- 110
+fit_file <- file.path(out_dir, paste0("hierarchical_i4_trim500_", model_version, "_fit.rds"))
+model_file <- file.path(out_dir, paste0("hierarchical_i4_trim500_", model_version, ".stan"))
+```
+
+## Data preparation and exclusions
+
+One row in `action_attempts.csv` represents a complete `action` attempt. We filter complete finite log-interval observations and then retain the fourth transition when its interval is at most 500 ms. We do **not** delete or overwrite the original dataset. The 110 ms fast/slow threshold remains a diagnostic only.
+
+```{r data-preparation}
+stopifnot(file.exists(input_path))
+action <- read.csv(input_path, stringsAsFactors = FALSE)
+required <- c("participant_id", paste0("log_pp_", 1:5))
+stopifnot(all(required %in% names(action)))
+valid <- Reduce(`&`, lapply(action[paste0("log_pp_", 1:5)], is.finite))
+action <- action[valid, , drop = FALSE]
+
+retained <- action[action$log_pp_4 <= log(cutoff_ms), , drop = FALSE]
+retained$participant_id <- factor(as.character(retained$participant_id))
+participant_ids <- levels(retained$participant_id)
+pid <- as.integer(retained$participant_id)
+n_i <- tabulate(pid, nbins = length(participant_ids))
+observed_fast_i <- tabulate(
+  pid[retained$log_pp_4 < log(fast_threshold_ms)],
+  nbins = length(participant_ids)
+)
+stopifnot(
+  nrow(retained) > 0,
+  all(n_i > 0),
+  all(retained$log_pp_4 <= log(cutoff_ms))
+)
+observed_always_slow <- sum(observed_fast_i == 0L)
+
+sample_summary <- data.frame(
+  quantity = c("Original attempts", "Excluded above 500 ms", "Retained attempts",
+               "Participants", "Retained always-slow participants"),
+  value = c(nrow(action), nrow(action) - nrow(retained), nrow(retained),
+            length(n_i), observed_always_slow)
+)
+knitr::kable(sample_summary, caption = "Analysis sample after the exclusion rule")
+
+stan_data <- list(
+  N = as.integer(nrow(retained)),
+  I = as.integer(length(n_i)),
+  pid = as.integer(pid),
+  n_i = as.integer(n_i),
+  y = as.numeric(retained$log_pp_4),
+  upper_log = as.numeric(log(cutoff_ms)),
+  fast_log = as.numeric(log(fast_threshold_ms))
+)
+```
+
+## Stan specification
+
+The Stan code below is reproduced from `10_hierarchical_DMM_trim500(2).R`, preserving the independent hierarchies, ordered means, normalized right-truncated likelihood, and posterior predictive generated quantities. 
+
+```{r stan-source}
+stan_code <- r"-(
+data {
+  int<lower=1> N;
+  int<lower=1> I;
+  array[N] int<lower=1, upper=I> pid;
+  array[I] int<lower=1> n_i;
+  vector[N] y;
+  real upper_log;
+  real fast_log;
+}
+parameters {
+  // Participant-specific mixture probabilities via logit-normal hierarchy.
+  real eta_pop;
+  real<lower=0> tau_p;
+  vector[I] eta_raw;
+
+  // Population centers for the low and high timing components.
+  real m;
+  real<lower=0> delta;
+  real<lower=0> tau_low;
+  real<lower=0> tau_high;
+  array[I] ordered[2] mu_i;
+
+  // Participant-specific residual SDs, retained from DMM Model 2.
+  real gamma0;
+  real<lower=0> omega;
+  vector[I] sigma_raw;
+}
+transformed parameters {
+  real mu_low_pop = m - 0.5 * delta;
+  real mu_high_pop = m + 0.5 * delta;
+  vector<lower=0, upper=1>[I] p_low;
+  vector<lower=0>[I] sigma_i;
+  for (i in 1:I) {
+    p_low[i] = inv_logit(eta_pop + tau_p * eta_raw[i]);
+    sigma_i[i] = exp(gamma0 + omega * sigma_raw[i]);
+  }
+}
+model {
+  // Previously used broad component-location and residual-SD priors.
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);          // Half-Normal from delta >= 0.
+  tau_low ~ normal(0, 0.30);       // Half-Normal.
+  tau_high ~ normal(0, 0.30);      // Half-Normal.
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);         // Half-Normal.
+  sigma_raw ~ std_normal();
+
+  // New weakly regularizing priors for person-specific mixture wei>ghts.
+  eta_pop ~ normal(0, 1.5);
+  tau_p ~ normal(0, 1.5);          // Half-Normal.
+  eta_raw ~ std_normal();
+
+  // Independent Normal location hierarchies, conditioned on ordering.
+  // Without the normalization term this would impose an unintended
+  // hyperparameter-dependent prior through the ordering restriction.
+  for (i in 1:I) {
+    target += normal_lpdf(mu_i[i][1] | mu_low_pop, tau_low);
+    target += normal_lpdf(mu_i[i][2] | mu_high_pop, tau_high);
+  }
+  target += -I * normal_lcdf(
+    0 | mu_low_pop - mu_high_pop,
+    sqrt(square(tau_low) + square(tau_high))
+  );
+
+  // Mixture is at the *observation* level; p_low is shared within person.
+  // Normalize each log-density by Pr(Y <= log(500)) to fit the retained
+  // observations with an explicit right-truncated likelihood.
+  for (j in 1:N) {
+    int i = pid[j];
+    real lp_y = log_mix(
+      p_low[i],
+      normal_lpdf(y[j] | mu_i[i][1], sigma_i[i]),
+      normal_lpdf(y[j] | mu_i[i][2], sigma_i[i])
+    );
+    real lp_keep = log_mix(
+      p_low[i],
+      normal_lcdf(upper_log | mu_i[i][1], sigma_i[i]),
+      normal_lcdf(upper_log | mu_i[i][2], sigma_i[i])
+    );
+    target += lp_y - lp_keep;
+  }
+}
+generated quantities {
+  vector<lower=0, upper=1>[I] p_fast_retained;
+  vector<lower=0, upper=1>[I] p_low_given_retained;
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+  int<lower=0> total_fast_rep = 0;
+
+  for (i in 1:I) {
+    real lp_low_keep = normal_lcdf(upper_log | mu_i[i][1], sigma_i[i]);
+    real lp_high_keep = normal_lcdf(upper_log | mu_i[i][2], sigma_i[i]);
+    real log_keep = log_mix(p_low[i], lp_low_keep, lp_high_keep);
+    real log_fast = log_mix(
+      p_low[i],
+      normal_lcdf(fast_log | mu_i[i][1], sigma_i[i]),
+      normal_lcdf(fast_log | mu_i[i][2], sigma_i[i])
+    );
+    int k_fast;
+
+    // Pr(Y < 110 ms | Y <= 500 ms, parameters).
+    p_fast_retained[i] = fmin(1, exp(log_fast - log_keep));
+    // Useful for interpreting the components after selection.
+    p_low_given_retained[i] = exp(log(p_low[i]) + lp_low_keep - log_keep);
+    k_fast = binomial_rng(n_i[i], p_fast_retained[i]);
+    total_fast_rep += k_fast;
+
+    if (k_fast == 0) {
+      n_always_slow_rep += 1;
+    } else if (k_fast == n_i[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+)-"
+
+# Keep the source available for inspection, even when loading a saved fit.
+writeLines(stan_code, model_file)
+```
+
+## Compile and sample (or reuse the saved fit)
+
+The original fitting configuration is four chains with 3,000 iterations per chain, including 1,500 warmup iterations. Sampling uses `adapt_delta = 0.98` and `max_treedepth = 12`. The documented run had poor ESS for some population parameters, one divergence, and 47 maximum-treedepth hits. **Do not treat a saved fit as converged merely because it loaded.**
+
+```{r model-fit}
+if (file.exists(fit_file) && !refit_model) {
+  fit_hier <- readRDS(fit_file)
+  cat("Loaded saved fit:", fit_file, "\n")
+} else {
+  # Stan syntax checking and compilation occur only when fitting.
+  invisible(rstan::stanc(
+    file = model_file,
+    model_name = paste0("hierarchical_i4_trim500_", model_version)
+  ))
+  compiled <- rstan::stan_model(
+    file = model_file,
+    model_name = paste0("hierarchical_i4_trim500_", model_version)
+  )
+  fit_hier <- rstan::sampling(
+    object = compiled,
+    data = stan_data,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = min(4L, parallel::detectCores()),
+    seed = 20261204,
+    control = list(adapt_delta = 0.98, max_treedepth = 12),
+    refresh = 250
+  )
+  if (fit_hier@mode != 0L) stop("Stan sampling did not complete successfully.")
+  saveRDS(fit_hier, fit_file)
+  cat("Saved fit:", fit_file, "\n")
+}
+stopifnot(inherits(fit_hier, "stanfit"), fit_hier@mode == 0L)
+```
+
+# MCMC diagnostics
+
+## Population parameter summary
+
+```{r convergence-summary}
+main_pars <- c("eta_pop", "tau_p", "m", "delta", "tau_low",
+               "tau_high", "gamma0", "omega", "mu_low_pop", "mu_high_pop")
+smry <- summary(fit_hier, pars = main_pars)$summary
+knitr::kable(
+  round(smry[, c("mean", "sd", "2.5%", "50%", "97.5%", "n_eff", "Rhat")], 3),
+  caption = "MCMC summary for population-level parameters"
+)
+```
+
+## Divergences, treedepth, and computational workload
+
+A divergence can indicate that HMC failed to resolve a difficult region of the posterior. Exceeding maximum treedepth means NUTS stopped extending an expensive trajectory at the configured limit. Low effective sample size (ESS) indicates inefficient exploration; R-hat above roughly 1.01 can indicate incomplete mixing. A *funnel* may involve hierarchical scale parameters and individual effects, and is **not** established from population-level pairs plots alone.
+
+```{r sampler-diagnostics}
+chain_info <- rstan::get_sampler_params(fit_hier, inc_warmup = FALSE)
+n_div <- sum(vapply(chain_info, function(x) sum(x[, "divergent__"]), numeric(1)))
+n_td <- sum(vapply(chain_info, function(x) sum(x[, "treedepth__"] >= 12), numeric(1)))
+leapfrog <- unlist(lapply(chain_info, function(x) x[, "n_leapfrog__"]))
+treedepth <- unlist(lapply(chain_info, function(x) x[, "treedepth__"]))
+
+sampler_summary <- data.frame(
+  diagnostic = c("Divergent transitions", "Max-treedepth hits", "Median leapfrog steps",
+                 "Mean leapfrog steps", "95th percentile leapfrog steps",
+                 "Percent leapfrog work at depth 12"),
+  value = c(n_div, n_td, median(leapfrog), mean(leapfrog),
+            unname(quantile(leapfrog, 0.95)),
+            100 * sum(leapfrog[treedepth >= 12]) / sum(leapfrog))
+)
+knitr::kable(sampler_summary, digits = 2)
+
+if (n_div > 0 || n_td > 0 || any(smry[, "Rhat"] > 1.01, na.rm = TRUE)) {
+  cat("\nWARNING: Treat substantive posterior conclusions as provisional until sampling issues are addressed.\n")
+}
+```
+
+## Trace plots and posterior geometry
+
+```{r traces, fig.height=7}
+print(rstan::traceplot(fit_hier, pars = c("eta_pop", "tau_p", "m",
+                                         "delta", "tau_low", "tau_high")))
+```
+
+```{r optional-pairs, eval=FALSE}
+# Run interactively when investigating posterior dependence.
+# The first plot inspects population parameters; to diagnose a funnel,
+# also inspect person-level effects against their hierarchy scale.
+rstan::pairs(fit_hier, pars = c("eta_pop", "tau_p", "m", "delta"))
+rstan::pairs(fit_hier, pars = c("tau_low", "tau_high", "gamma0", "omega"))
+```
+
+**Diagnostic notes to update after a reliable fit:**
+
+- Is the `eta_pop` / `m` posterior highly correlated? What does that mean for identification of mixing weights and component locations?
+- Do the participant-level means have poor geometry near low hierarchy SDs? The weight and residual-SD effects are already non-centered, but the ordered component means are centered.
+- If tuning `adapt_delta` or `max_treedepth`, save the changed run under a new version and compare both ESS and computational cost.
+
+# Posterior predictive checks (retained observations only)
+
+The plotted counts refer to **retained** attempts, not the original full-data process. We predict how many participants have zero intervals below 110 ms, a mixture of intervals below and above 110 ms, or exclusively intervals below 110 ms.
+
+```{r ppc-table}
+draws <- rstan::extract(
+  fit_hier,
+  pars = c("n_always_slow_rep", "n_mixed_rep", "n_always_fast_rep",
+           "total_fast_rep", "p_fast_retained", "p_low",
+           "p_low_given_retained", "sigma_i")
+)
+
+ppc <- data.frame(
+  category = c("Always slow", "Mixed", "Always fast"),
+  observed = c(sum(observed_fast_i == 0),
+               sum(observed_fast_i > 0 & observed_fast_i < n_i),
+               sum(observed_fast_i == n_i)),
+  predicted_median = c(median(draws$n_always_slow_rep),
+                       median(draws$n_mixed_rep),
+                       median(draws$n_always_fast_rep)),
+  predicted_lo = c(unname(quantile(draws$n_always_slow_rep, 0.025)),
+                   unname(quantile(draws$n_mixed_rep, 0.025)),
+                   unname(quantile(draws$n_always_fast_rep, 0.025))),
+  predicted_hi = c(unname(quantile(draws$n_always_slow_rep, 0.975)),
+                   unname(quantile(draws$n_mixed_rep, 0.975)),
+                   unname(quantile(draws$n_always_fast_rep, 0.975)))
+)
+knitr::kable(ppc, digits = 1, caption = "Observed and predicted counts for retained attempts")
+cat("Observed fast intervals:", sum(observed_fast_i),
+    "| predicted median:", median(draws$total_fast_rep), "\n")
+write.csv(ppc, file.path(out_dir, "ppc_counts_v1.csv"), row.names = FALSE)
+```
+
+```{r ppc-histogram, fig.height=5}
+hist(
+  draws$n_always_slow_rep,
+  breaks = seq(-0.5, length(n_i) + 0.5, by = 1),
+  col = "steelblue", border = "white",
+  main = "Posterior predictive always-slow participants",
+  sub = "Retained i -> o intervals (<= 500 ms)",
+  xlab = "Number of always-slow participants"
+)
+abline(v = observed_always_slow, col = "red", lwd = 3)
+legend("topright", legend = paste("Observed:", observed_always_slow),
+       lty = 1, lwd = 3, col = "red", bty = "n")
+```
+
+## Participant-specific diagnostic table
+
+```{r participant-diagnostics}
+participant_summary <- data.frame(
+  participant_id = participant_ids,
+  n = n_i,
+  observed_fast = observed_fast_i,
+  observed_fast_fraction = observed_fast_i / n_i,
+  predicted_fast_fraction = colMeans(draws$p_fast_retained),
+  mean_low_component_weight = colMeans(draws$p_low),
+  mean_low_weight_after_selection = colMeans(draws$p_low_given_retained),
+  median_residual_SD = apply(draws$sigma_i, 2, median)
+)
+participant_summary$expected_fast <- participant_summary$n *
+                                     participant_summary$predicted_fast_fraction
+write.csv(participant_summary,
+          file.path(out_dir, "participant_summary_v1.csv"), row.names = FALSE)
+knitr::kable(head(participant_summary[order(-participant_summary$expected_fast), ], 12),
+             digits = 3, caption = "Participants with the largest predicted fast counts")
+```
+
+## Interpretation and limitations
+
+**Initial run (December 5, 2026):** The reported posterior predictive medians were 36 always-slow, 40 mixed, and 9 always-fast participants, versus 40, 36, and 9 observed. The total fast-interval median was 846 versus 843 observed. However, the same run had **1 divergent transition, 47 max-treedepth hits, and particularly low ESS for `eta_pop` and `m`**. Thus these are **promising but provisional** model checks. In-sample posterior predictive agreement does not establish out-of-sample authentication discrimination.
+
+**Open modelling issue:** The posterior population component locations became close together even though participants' individual component locations vary widely. Inspect identification, sensitivity, and convergence before interpreting the two components as stable physiological typing modes.
+
+# Next steps: towards authentication
+
+The purpose of this final modelling step is to create a better predictive distribution for `i -> o`, not to optimize the descriptive statistic of 40 always-slow participants. After resolving convergence, a modular authentication system could use the hierarchical DMM for transition 4 and a refitted Model 3 for transitions 1, 2, 3, and 5. Both models must be fitted on the **training weeks only**, then evaluated on chronological holdout attempts (for example, enrollment weeks 1-6, validation week 7, test week 8), with a consistent rule for intervals above 500 ms. A joint density model would be different; combining separate marginal densities is an approximation.
+
+**Research log / edits:**
+
+- *What changed in this version?* Write your next note here.
+- *Did MCMC geometry improve?* Record R-hat, bulk/tail ESS, divergences, and treedepth changes.
+- *What is the authentication experiment?* Specify held-out splits, genuine/impostor reference scores, and the decision threshold before using test results.
+
+# Non-centering
+
+Dr. Bolker also suggested non-centering; in fact, he anticipated that this hierarchical mixture model would be computationally difficult to sample. Upon reviewing the Stan implementation, we found that the participant-specific mixture probabilities and residual standard deviations were already non-centered. However, the participant-specific low- and high-component means were still sampled directly using a centered, ordered parameterization. We therefore introduced a partially non-centered parameterization, expressing the two component means through a positive separation and a standardized conditional location parameter. This transformation preserves the original priors, ordering constraint, and likelihood while changing the posterior geometry explored by HMC. 
+
+```{r}
+
+# ============================================================
+# V2: PARTIALLY NON-CENTERED HIERARCHICAL DMM
+# Same statistical model as v1, different parameterization
+# ============================================================
+
+library(rstan)
+
+stopifnot(exists("stan_data"), exists("out_dir"))
+
+stan_code_v2 <- r"-(
+
+data {
+  int<lower=1> N;
+  int<lower=1> I;
+  array[N] int<lower=1, upper=I> pid;
+  array[I] int<lower=1> n_i;
+  vector[N] y;
+  real upper_log;
+  real fast_log;
+}
+
+parameters {
+
+  // Participant-specific mixture weights
+  real eta_pop;
+  real<lower=0> tau_p;
+  vector[I] eta_raw;
+
+  // Population component locations
+  real m;
+  real<lower=0> delta;
+  real<lower=0> tau_low;
+  real<lower=0> tau_high;
+
+  // NEW: reparameterized participant component means
+  vector<lower=0>[I] gap_i;
+  vector[I] mu_low_raw;
+
+  // Participant-specific residual SD
+  real gamma0;
+  real<lower=0> omega;
+  vector[I] sigma_raw;
+}
+
+transformed parameters {
+
+  real mu_low_pop = m - 0.5 * delta;
+  real mu_high_pop = m + 0.5 * delta;
+
+  vector<lower=0, upper=1>[I] p_low;
+  vector<lower=0>[I] sigma_i;
+
+  array[I] vector[2] mu_i;
+
+  // Conditional Normal calculations
+  real V = square(tau_low) + square(tau_high);
+
+  real low_share = square(tau_low) / V;
+
+  real low_cond_sd =
+    tau_low * tau_high / sqrt(V);
+
+  for (i in 1:I) {
+
+    p_low[i] = inv_logit(
+      eta_pop + tau_p * eta_raw[i]
+    );
+
+    sigma_i[i] = exp(
+      gamma0 + omega * sigma_raw[i]
+    );
+
+    // Non-centered conditional low-component mean
+    mu_i[i][1] =
+      mu_low_pop
+      - low_share * (gap_i[i] - delta)
+      + low_cond_sd * mu_low_raw[i];
+
+    // Positive gap guarantees ordered means
+    mu_i[i][2] = mu_i[i][1] + gap_i[i];
+  }
+}
+
+model {
+
+  // Identical population priors to v1
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+  tau_low ~ normal(0, 0.30);
+  tau_high ~ normal(0, 0.30);
+
+  eta_pop ~ normal(0, 1.5);
+  tau_p ~ normal(0, 1.5);
+  eta_raw ~ std_normal();
+
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);
+  sigma_raw ~ std_normal();
+
+  // NEW: partially non-centered component hierarchy
+  mu_low_raw ~ std_normal();
+
+  gap_i ~ normal(delta, sqrt(
+    square(tau_low) + square(tau_high)
+  ));
+
+  // Normalize the positive-gap prior.
+  // This preserves v1's ordered Normal hierarchy.
+  target += -I * normal_lccdf(
+    0 | delta,
+    sqrt(square(tau_low) + square(tau_high))
+  );
+
+  // Identical observation likelihood to v1
+  for (j in 1:N) {
+
+    int i = pid[j];
+
+    real lp_y = log_mix(
+      p_low[i],
+      normal_lpdf(
+        y[j] | mu_i[i][1], sigma_i[i]
+      ),
+      normal_lpdf(
+        y[j] | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    // Right-truncation normalization at 500 ms
+    real lp_keep = log_mix(
+      p_low[i],
+      normal_lcdf(
+        upper_log | mu_i[i][1], sigma_i[i]
+      ),
+      normal_lcdf(
+        upper_log | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    target += lp_y - lp_keep;
+  }
+}
+
+generated quantities {
+
+  vector<lower=0, upper=1>[I] p_fast_retained;
+  vector<lower=0, upper=1>[I] p_low_given_retained;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+  int<lower=0> total_fast_rep = 0;
+
+  for (i in 1:I) {
+
+    real lp_low_keep = normal_lcdf(
+      upper_log | mu_i[i][1], sigma_i[i]
+    );
+
+    real lp_high_keep = normal_lcdf(
+      upper_log | mu_i[i][2], sigma_i[i]
+    );
+
+    real log_keep = log_mix(
+      p_low[i], lp_low_keep, lp_high_keep
+    );
+
+    real log_fast = log_mix(
+      p_low[i],
+      normal_lcdf(
+        fast_log | mu_i[i][1], sigma_i[i]
+      ),
+      normal_lcdf(
+        fast_log | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    int k_fast;
+
+    p_fast_retained[i] = fmin(
+      1, fmax(0, exp(log_fast - log_keep))
+    );
+
+    p_low_given_retained[i] = exp(
+      log(p_low[i]) + lp_low_keep - log_keep
+    );
+
+    k_fast = binomial_rng(
+      n_i[i], p_fast_retained[i]
+    );
+
+    total_fast_rep += k_fast;
+
+    if (k_fast == 0) {
+      n_always_slow_rep += 1;
+    } else if (k_fast == n_i[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+
+)-"
+
+# ============================================================
+# Compile and fit V2
+# ============================================================
+
+model_file_v2 <- file.path(
+  out_dir,
+  "hierarchical_i4_trim500_v2.stan"
+)
+
+fit_file_v2 <- file.path(
+  out_dir,
+  "hierarchical_i4_trim500_v2_fit.rds"
+)
+
+writeLines(stan_code_v2, model_file_v2)
+
+if (file.exists(fit_file_v2)) {
+
+  cat("Loading existing v2 fit.\n")
+  fit_hier_v2 <- readRDS(fit_file_v2)
+
+} else {
+
+  # Stop immediately if Stan syntax is invalid
+  rstan::stanc(
+    file = model_file_v2,
+    model_name = "hierarchical_i4_trim500_v2"
+  )
+
+  compiled_v2 <- rstan::stan_model(
+    file = model_file_v2,
+    model_name = "hierarchical_i4_trim500_v2"
+  )
+
+  fit_hier_v2 <- rstan::sampling(
+    object = compiled_v2,
+    data = stan_data,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = min(4L, parallel::detectCores()),
+    seed = 20261204,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  if (fit_hier_v2@mode != 0L) {
+    stop("V2 sampling did not complete successfully.")
+  }
+
+  saveRDS(fit_hier_v2, fit_file_v2)
+}
+
+# ============================================================
+# Compare V1 versus V2
+# ============================================================
+
+main_pars <- c(
+  "eta_pop", "tau_p", "m", "delta",
+  "tau_low", "tau_high",
+  "gamma0", "omega"
+)
+
+diagnose_fit <- function(fit, label) {
+
+  s <- summary(fit, pars = main_pars)$summary
+
+  chains <- rstan::get_sampler_params(
+    fit, inc_warmup = FALSE
+  )
+
+  leapfrog <- unlist(lapply(
+    chains,
+    function(x) x[, "n_leapfrog__"]
+  ))
+
+  divergences <- sum(vapply(
+    chains,
+    function(x) sum(x[, "divergent__"]),
+    numeric(1)
+  ))
+
+  treedepth_hits <- sum(vapply(
+    chains,
+    function(x) sum(x[, "treedepth__"] >= 12),
+    numeric(1)
+  ))
+
+  data.frame(
+    model = label,
+    divergences = divergences,
+    treedepth_hits = treedepth_hits,
+    total_leapfrog = sum(leapfrog),
+    median_leapfrog = median(leapfrog),
+    min_ESS = min(s[, "n_eff"], na.rm = TRUE),
+    max_Rhat = max(s[, "Rhat"], na.rm = TRUE),
+    ESS_eta_pop = s["eta_pop", "n_eff"],
+    ESS_m = s["m", "n_eff"],
+    Rhat_eta_pop = s["eta_pop", "Rhat"],
+    Rhat_m = s["m", "Rhat"]
+  )
+}
+
+v1_path <- file.path(
+  out_dir,
+  "hierarchical_i4_trim500_v1_fit.rds"
+)
+
+if (file.exists(v1_path)) {
+
+  fit_v1 <- readRDS(v1_path)
+
+  geometry_comparison <- rbind(
+    diagnose_fit(fit_v1, "V1 centered means"),
+    diagnose_fit(fit_hier_v2, "V2 non-centered means")
+  )
+
+} else {
+
+  geometry_comparison <- diagnose_fit(
+    fit_hier_v2, "V2 non-centered means"
+  )
+}
+
+knitr::kable(
+  geometry_comparison,
+  digits = 2,
+  caption = "HMC geometry comparison: V1 versus V2"
+)
+
+# Check posterior predictive count under V2
+draws_v2 <- rstan::extract(
+  fit_hier_v2,
+  pars = "n_always_slow_rep"
+)
+
+cat(
+  "\nV2 predicted always-slow median:",
+  median(draws_v2$n_always_slow_rep),
+  "\n"
+)
+
+cat(
+  "V2 95% predictive interval:",
+  quantile(
+    draws_v2$n_always_slow_rep,
+    c(0.025, 0.975)
+  ),
+  "\n"
+)
+
+```
+
+The MCMC diagnostics for $\eta$ and $m$ have gone from bad to catastrophic.
+
+## Posterior geometry diagnostics
+
+```{r}
+
+# Trace plots: are the chains exploring the same regions?
+rstan::traceplot(
+  fit_hier_v2,
+  pars = c(
+    "eta_pop", "m", "delta",
+    "tau_p", "tau_low", "tau_high"
+  ),
+  inc_warmup = FALSE
+)
+
+# Compare parameter medians separately for each chain
+pars_check <- c(
+  "eta_pop", "m", "delta",
+  "tau_p", "tau_low", "tau_high",
+  "gamma0", "omega", "lp__"
+)
+
+a <- rstan::extract(
+  fit_hier_v2,
+  pars = pars_check,
+  permuted = FALSE
+)
+
+chain_medians <- sapply(
+  pars_check,
+  function(p) apply(a[, , p], 2, median)
+)
+
+rownames(chain_medians) <- paste0(
+  "Chain ", seq_len(nrow(chain_medians))
+)
+
+print(round(chain_medians, 3))
+
+```
+
+
+```{r}
+
+# Compare posterior parameters and predictions by chain
+
+pars <- c(
+  "eta_pop", "tau_p", "m", "delta",
+  "tau_low", "tau_high",
+  "n_always_slow_rep", "total_fast_rep"
+)
+
+samples <- rstan::extract(
+  fit_hier_v2,
+  pars = pars,
+  permuted = FALSE
+)
+
+chain_summary <- do.call(
+  rbind,
+  lapply(seq_len(dim(samples)[2]), function(ch) {
+    x <- samples[, ch, ]
+
+    data.frame(
+      chain = ch,
+      eta_pop = median(x[, "eta_pop"]),
+      tau_p = median(x[, "tau_p"]),
+      m = median(x[, "m"]),
+      delta = median(x[, "delta"]),
+      tau_low = median(x[, "tau_low"]),
+      tau_high = median(x[, "tau_high"]),
+      predicted_always_slow =
+        median(x[, "n_always_slow_rep"]),
+      predicted_total_fast =
+        median(x[, "total_fast_rep"])
+    )
+  })
+)
+
+print(round(chain_summary, 3))
+
+```
+
+
+```{r}
+
+
+# Participant-level predictions by posterior regime
+a <- rstan::extract(
+  fit_hier_v2,
+  pars = "p_fast_retained",
+  permuted = FALSE
+)
+
+idx <- grep(
+  "^p_fast_retained\\[",
+  dimnames(a)[[3]]
+)
+
+stopifnot(length(idx) == length(participant_ids))
+
+chain_predictions <- sapply(
+  seq_len(dim(a)[2]),
+  function(ch) {
+    apply(a[, ch, idx, drop = FALSE], 3, mean)
+  }
+)
+
+regime_A <- rowMeans(
+  chain_predictions[, c(1, 4), drop = FALSE]
+)
+
+regime_B <- rowMeans(
+  chain_predictions[, c(2, 3), drop = FALSE]
+)
+
+
+
+plot(
+  regime_A, regime_B,
+  xlab = "Predicted fast fraction: Regime A",
+  ylab = "Predicted fast fraction: Regime B",
+  main = "Participant predictions across posterior regimes",
+  pch = 16
+)
+abline(0, 1, lty = 2)
+
+```
+
+Surprisingly, the posterior is multimodal. However, the two modes don't seem to produce different predictions for each participant.
+
+## Participants that the two regions disagree On
+
+```{r}
+
+comparison <- data.frame(
+  participant = participant_ids,
+  observed_fast_fraction = observed_fast_i / n_i,
+  regime_A = regime_A,
+  regime_B = regime_B,
+  absolute_difference = abs(regime_A - regime_B)
+)
+
+comparison <- comparison[
+  order(-comparison$absolute_difference),
+]
+
+print(head(comparison, 15), row.names = FALSE)
+
+
+# Overall agreement between regimes
+cor(comparison$regime_A, comparison$regime_B)
+
+# Distribution of absolute differences
+summary(comparison$absolute_difference)
+
+# Participants with meaningful differences
+sum(comparison$absolute_difference > 0.05)
+sum(comparison$absolute_difference > 0.10)
+sum(comparison$absolute_difference > 0.20)
+
+# Inspect the largest disagreements
+head(
+  comparison[
+    order(-comparison$absolute_difference),
+    c(
+      "participant",
+      "observed_fast_fraction",
+      "regime_A",
+      "regime_B",
+      "absolute_difference"
+    )
+  ],
+  10
+)
+
+```
+
+## Compare particpants 70 and 73
+
+```{r}
+
+# ============================================================
+# V2: FULL PREDICTIVE DENSITIES ACROSS POSTERIOR REGIMES
+# Participants 73 and 70
+# ============================================================
+
+library(rstan)
+
+stopifnot(
+  exists("fit_hier_v2"),
+  exists("participant_ids"),
+  exists("retained"),
+  exists("pid")
+)
+
+set.seed(20261206)
+
+target_participants <- c("73", "70")
+
+# Regime A: chains 1 and 4
+# Regime B: chains 2 and 3
+regimes <- list(
+  A = c(1, 4),
+  B = c(2, 3)
+)
+
+upper_log <- log(500)
+fast_log <- log(110)
+
+# Sampling fewer draws for plotting only.
+# The fitted posterior is NOT modified.
+n_draws_per_chain <- 400L
+
+samples <- rstan::extract(
+  fit_hier_v2,
+  pars = c("p_low", "mu_i", "sigma_i"),
+  permuted = FALSE
+)
+
+parameter_names <- dimnames(samples)[[3]]
+
+# ------------------------------------------------------------
+# 1. Extract participant-specific parameters by chain
+# ------------------------------------------------------------
+
+get_participant_draws <- function(id, chains) {
+
+  i <- match(as.character(id), participant_ids)
+
+  if (is.na(i)) {
+    stop("Participant not found: ", id)
+  }
+
+  wanted <- c(
+    sprintf("p_low[%d]", i),
+    sprintf("mu_i[%d,1]", i),
+    sprintf("mu_i[%d,2]", i),
+    sprintf("sigma_i[%d]", i)
+  )
+
+  cols <- match(wanted, parameter_names)
+
+  if (anyNA(cols)) {
+    stop(
+      "Cannot find Stan parameters: ",
+      paste(wanted[is.na(cols)], collapse = ", ")
+    )
+  }
+
+  result <- lapply(chains, function(ch) {
+
+    rows <- sample.int(
+      dim(samples)[1],
+      min(n_draws_per_chain, dim(samples)[1])
+    )
+
+    x <- samples[rows, ch, cols, drop = FALSE]
+
+    x <- matrix(x, ncol = 4)
+
+    colnames(x) <- c(
+      "p", "mu_low", "mu_high", "sigma"
+    )
+
+    as.data.frame(x)
+  })
+
+  do.call(rbind, result)
+}
+
+# ------------------------------------------------------------
+# 2. Compute right-truncated mixture densities
+#
+# Model was fitted on log(milliseconds).
+# We convert to milliseconds using the Jacobian 1/x.
+# ------------------------------------------------------------
+
+grid_ms <- seq(1, 500, length.out = 400)
+
+predictive_curves <- function(draws) {
+
+  # Pr(Y <= log(500)) for each posterior draw
+  Z <- with(
+    draws,
+    p * pnorm(
+      upper_log, mu_low, sigma
+    ) +
+    (1 - p) * pnorm(
+      upper_log, mu_high, sigma
+    )
+  )
+
+  Z <- pmax(Z, 1e-300)
+
+  # Each column corresponds to one timing value.
+  # Each row corresponds to one posterior draw.
+  density_draws <- vapply(
+    grid_ms,
+    function(ms) {
+
+      log_ms <- log(ms)
+
+      numerator <-
+        draws$p * dnorm(
+          log_ms,
+          draws$mu_low,
+          draws$sigma
+        ) +
+        (1 - draws$p) * dnorm(
+          log_ms,
+          draws$mu_high,
+          draws$sigma
+        )
+
+      numerator / (Z * ms)
+    },
+    numeric(nrow(draws))
+  )
+
+  list(
+    mean = colMeans(density_draws),
+    lo = apply(density_draws, 2, quantile, 0.05),
+    hi = apply(density_draws, 2, quantile, 0.95)
+  )
+}
+
+# ------------------------------------------------------------
+# 3. Summarize the fast probabilities within each regime
+# ------------------------------------------------------------
+
+fast_probability <- function(draws) {
+
+  numerator <- with(
+    draws,
+    p * pnorm(
+      fast_log, mu_low, sigma
+    ) +
+    (1 - p) * pnorm(
+      fast_log, mu_high, sigma
+    )
+  )
+
+  denominator <- with(
+    draws,
+    p * pnorm(
+      upper_log, mu_low, sigma
+    ) +
+    (1 - p) * pnorm(
+      upper_log, mu_high, sigma
+    )
+  )
+
+  mean(numerator / pmax(denominator, 1e-300))
+}
+
+# ------------------------------------------------------------
+# 4. Produce density comparison plots
+# ------------------------------------------------------------
+
+old_par <- par(mfrow = c(1, 2),
+               mar = c(4, 4, 3, 1))
+
+results <- list()
+
+for (id in target_participants) {
+
+  i <- match(id, participant_ids)
+
+  # Observed retained intervals in milliseconds
+  observed_ms <- exp(
+    retained$log_pp_4[pid == i]
+  )
+
+  draws_A <- get_participant_draws(
+    id, regimes$A
+  )
+
+  draws_B <- get_participant_draws(
+    id, regimes$B
+  )
+
+  curve_A <- predictive_curves(draws_A)
+  curve_B <- predictive_curves(draws_B)
+
+  # Trapezoidal approximation of total variation distance
+  difference <- abs(
+    curve_A$mean - curve_B$mean
+  )
+
+  tv <- 0.5 * sum(
+    diff(grid_ms) *
+      (head(difference, -1) +
+         tail(difference, -1)) / 2
+  )
+
+  p_A <- fast_probability(draws_A)
+  p_B <- fast_probability(draws_B)
+
+  results[[id]] <- data.frame(
+    participant = id,
+    n = length(observed_ms),
+    observed_fast = mean(observed_ms < 110),
+    regime_A_fast = p_A,
+    regime_B_fast = p_B,
+    TV_distance = tv
+  )
+
+  # Histogram with density scale
+  h <- hist(
+    observed_ms,
+    breaks = seq(0, 500, by = 20),
+    plot = FALSE
+  )
+
+  ylim_max <- 1.15 * max(
+    h$density,
+    curve_A$hi,
+    curve_B$hi
+  )
+
+  plot(
+    h,
+    freq = FALSE,
+    xlim = c(0, 500),
+    ylim = c(0, ylim_max),
+    col = "gray90",
+    border = "white",
+    main = paste("Participant", id),
+    xlab = "i -> o interval (ms)",
+    ylab = "Density"
+  )
+
+  # Pointwise 90% credible bands
+  polygon(
+    c(grid_ms, rev(grid_ms)),
+    c(curve_A$lo, rev(curve_A$hi)),
+    col = adjustcolor("steelblue", alpha.f = 0.18),
+    border = NA
+  )
+
+  polygon(
+    c(grid_ms, rev(grid_ms)),
+    c(curve_B$lo, rev(curve_B$hi)),
+    col = adjustcolor("firebrick", alpha.f = 0.15),
+    border = NA
+  )
+
+  # Posterior mean densities
+  lines(
+    grid_ms,
+    curve_A$mean,
+    col = "steelblue",
+    lwd = 2.5
+  )
+
+  lines(
+    grid_ms,
+    curve_B$mean,
+    col = "firebrick",
+    lwd = 2.5
+  )
+
+  # Our exploratory fast/slow threshold
+  abline(
+    v = 110,
+    lty = 3,
+    col = "gray40"
+  )
+
+  legend(
+    "topright",
+    legend = c(
+      "Regime A (chains 1,4)",
+      "Regime B (chains 2,3)",
+      "110 ms threshold"
+    ),
+    col = c(
+      "steelblue",
+      "firebrick",
+      "gray40"
+    ),
+    lty = c(1, 1, 3),
+    lwd = c(2, 2, 1),
+    bty = "n",
+    cex = 0.75
+  )
+}
+
+par(old_par)
+
+# ------------------------------------------------------------
+# 5. Numerical comparison
+# ------------------------------------------------------------
+
+density_comparison <- do.call(
+  rbind,
+  results
+)
+
+rownames(density_comparison) <- NULL
+
+knitr::kable(
+  density_comparison,
+  digits = 4,
+  caption = paste(
+    "Participant-specific predictive distributions",
+    "under the two posterior regimes"
+  )
+)
+
+```
+
+## Examining spikes
+
+
+```{r}
+
+# ============================================================
+# Check how much mass each regime assigns to extremely
+# short i -> o intervals
+# ============================================================
+
+predict_under <- function(draws, cutoff_ms) {
+
+  numerator <- with(draws,
+    p * pnorm(log(cutoff_ms), mu_low, sigma) +
+      (1 - p) * pnorm(log(cutoff_ms), mu_high, sigma)
+  )
+
+  denominator <- with(draws,
+    p * pnorm(log(500), mu_low, sigma) +
+      (1 - p) * pnorm(log(500), mu_high, sigma)
+  )
+
+  mean(numerator / denominator)
+}
+
+results_short <- list()
+
+for (id in c("73", "70")) {
+
+  i <- match(id, participant_ids)
+  observed_ms <- exp(retained$log_pp_4[pid == i])
+
+  for (regime in names(regimes)) {
+
+    d <- get_participant_draws(id, regimes[[regime]])
+
+    results_short[[length(results_short) + 1]] <-
+      data.frame(
+        participant = id,
+        regime = regime,
+        observed_below_20 =
+          mean(observed_ms < 20),
+        predicted_below_20 =
+          predict_under(d, 20),
+        observed_below_50 =
+          mean(observed_ms < 50),
+        predicted_below_50 =
+          predict_under(d, 50),
+        observed_below_110 =
+          mean(observed_ms < 110),
+        predicted_below_110 =
+          predict_under(d, 110)
+      )
+  }
+}
+
+knitr::kable(
+  do.call(rbind, results_short),
+  digits = 4,
+  caption = "Observed versus predicted short-interval fractions"
+)
+
+```
+
+## Inspecting raw intervals for extremeties (participant 73 and 70)
+
+Model is based on HDMM v1.
+
+```{r}
+
+# Inspect actual i -> o intervals for participants 73 and 70
+
+for (id in c("73", "70")) {
+
+  i <- match(id, participant_ids)
+
+  ms <- exp(retained$log_pp_4[pid == i])
+
+  cat("\nParticipant:", id, "\n")
+  cat("Number of attempts:", length(ms), "\n")
+  cat("Sorted intervals (ms):\n")
+
+  print(round(sort(ms), 3))
+
+  cat("\nSummary:\n")
+  print(summary(ms))
+}
+
+
+```
+
+## Inspecting raw intervals for all participants
+
+```{r}
+
+
+# Extreme short/long intervals among retained observations
+
+ms <- exp(retained$log_pp_4)
+
+interval_summary <- data.frame(
+  participant = participant_ids,
+  n = n_i,
+  below_20 = tabulate(pid[ms < 20], nbins = length(n_i)),
+  below_50 = tabulate(pid[ms < 50], nbins = length(n_i)),
+  above_400 = tabulate(pid[ms > 400], nbins = length(n_i))
+)
+
+cat("Total intervals below 20 ms:", sum(ms < 20), "\n")
+cat("Total intervals below 50 ms:", sum(ms < 50), "\n")
+cat("Total intervals above 400 ms:", sum(ms > 400), "\n")
+
+cat("Participants with at least one interval below 20 ms:",
+    sum(interval_summary$below_20 > 0), "\n")
+
+print(
+  subset(interval_summary, below_20 > 0 | above_400 > 0),
+  row.names = FALSE
+)
+
+```
+
+# Sensitivity analysis, truncating the interval from (0ms, 500 ms) -> (20 ms, 500 ms)
+
+```{r}
+
+# ============================================================
+# V3: HIERARCHICAL DMM WITH TWO-SIDED TRIMMING
+# 20 <= i -> o interval <= 500 ms
+#
+# Same CENTERED parameterization and priors as V1.
+# Only the retained data and truncation bounds change.
+# ============================================================
+
+library(rstan)
+
+# ------------------------------------------------------------
+# 1. Prepare new data without modifying V1 or V2
+# ------------------------------------------------------------
+
+stopifnot(exists("action"), exists("out_dir"))
+
+lower_ms <- 20
+upper_ms <- 500
+fast_threshold_ms <- 110
+
+retained_20_500 <- action[
+  is.finite(action$log_pp_4) &
+    action$log_pp_4 >= log(lower_ms) &
+    action$log_pp_4 <= log(upper_ms),
+  ,
+  drop = FALSE
+]
+
+retained_20_500$participant_id <- factor(
+  as.character(retained_20_500$participant_id)
+)
+
+participant_ids_20_500 <- levels(
+  retained_20_500$participant_id
+)
+
+pid_20_500 <- as.integer(
+  retained_20_500$participant_id
+)
+
+n_i_20_500 <- tabulate(
+  pid_20_500,
+  nbins = length(participant_ids_20_500)
+)
+
+observed_fast_i_20_500 <- tabulate(
+  pid_20_500[
+    retained_20_500$log_pp_4 < log(fast_threshold_ms)
+  ],
+  nbins = length(n_i_20_500)
+)
+
+stan_data_20_500 <- list(
+  N = as.integer(nrow(retained_20_500)),
+  I = as.integer(length(n_i_20_500)),
+  pid = as.integer(pid_20_500),
+  n_i = as.integer(n_i_20_500),
+  y = as.numeric(retained_20_500$log_pp_4),
+  lower_log = log(lower_ms),
+  upper_log = log(upper_ms),
+  fast_log = log(fast_threshold_ms)
+)
+
+cat("Retained observations:", stan_data_20_500$N, "\n")
+cat("Participants:", stan_data_20_500$I, "\n")
+cat(
+  "Participant 34 observations:",
+  n_i_20_500[
+    match("34", participant_ids_20_500)
+  ],
+  "\n"
+)
+
+# ------------------------------------------------------------
+# 2. Stan model
+#
+# Same hierarchical structure as V1.
+# New: conditional likelihood for 20 <= Y_ms <= 500.
+# ------------------------------------------------------------
+
+stan_code_20_500 <- r"-(
+
+
+functions {
+  // Log probability that a Normal observation falls
+  // between two bounds.
+  real normal_interval_lprob(
+      real lower_bound,
+      real upper_bound,
+      real mu,
+      real sigma) {
+
+    if (lower_bound > mu) {
+      return log_diff_exp(
+        normal_lccdf(lower_bound | mu, sigma),
+        normal_lccdf(upper_bound | mu, sigma)
+      );
+    } else {
+      return log_diff_exp(
+        normal_lcdf(upper_bound | mu, sigma),
+        normal_lcdf(lower_bound | mu, sigma)
+      );
+    }
+  }
+}
+
+
+data {
+  int<lower=1> N;
+  int<lower=1> I;
+  array[N] int<lower=1, upper=I> pid;
+  array[I] int<lower=1> n_i;
+
+  vector[N] y;
+
+  real lower_log;
+  real upper_log;
+  real fast_log;
+}
+
+parameters {
+
+  // Participant-specific mixture probabilities
+  real eta_pop;
+  real<lower=0> tau_p;
+  vector[I] eta_raw;
+
+  // Population component locations
+  real m;
+  real<lower=0> delta;
+
+  real<lower=0> tau_low;
+  real<lower=0> tau_high;
+
+  // CENTERED ordered participant means, as in V1
+  array[I] ordered[2] mu_i;
+
+  // Participant-specific residual standard deviations
+  real gamma0;
+  real<lower=0> omega;
+  vector[I] sigma_raw;
+}
+
+transformed parameters {
+
+  real mu_low_pop = m - 0.5 * delta;
+  real mu_high_pop = m + 0.5 * delta;
+
+  vector<lower=0, upper=1>[I] p_low;
+  vector<lower=0>[I] sigma_i;
+
+  for (i in 1:I) {
+
+    p_low[i] = inv_logit(
+      eta_pop + tau_p * eta_raw[i]
+    );
+
+    sigma_i[i] = exp(
+      gamma0 + omega * sigma_raw[i]
+    );
+  }
+}
+
+model {
+
+  // Identical population priors to V1
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+
+  tau_low ~ normal(0, 0.30);
+  tau_high ~ normal(0, 0.30);
+
+  eta_pop ~ normal(0, 1.5);
+  tau_p ~ normal(0, 1.5);
+  eta_raw ~ std_normal();
+
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);
+  sigma_raw ~ std_normal();
+
+  // Same ordered Gaussian hierarchy as V1
+  for (i in 1:I) {
+    target += normal_lpdf(
+      mu_i[i][1] | mu_low_pop, tau_low
+    );
+
+    target += normal_lpdf(
+      mu_i[i][2] | mu_high_pop, tau_high
+    );
+  }
+
+  // Normalization of ordered hierarchical prior
+  target += -I * normal_lcdf(
+    0 | mu_low_pop - mu_high_pop,
+    sqrt(square(tau_low) + square(tau_high))
+  );
+
+  // Observation-level mixture likelihood
+  for (j in 1:N) {
+
+    int i = pid[j];
+
+    real lp_y = log_mix(
+      p_low[i],
+      normal_lpdf(
+        y[j] | mu_i[i][1], sigma_i[i]
+      ),
+      normal_lpdf(
+        y[j] | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    // Probability of being retained: 20 to 500 ms
+    real lp_keep = log_mix(
+      p_low[i],
+      normal_interval_lprob(
+        lower_log, upper_log,
+        mu_i[i][1], sigma_i[i]
+      ),
+      normal_interval_lprob(
+        lower_log, upper_log,
+        mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    target += lp_y - lp_keep;
+  }
+}
+
+generated quantities {
+
+  vector<lower=0, upper=1>[I] p_fast_retained;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+  int<lower=0> total_fast_rep = 0;
+
+  for (i in 1:I) {
+
+    real log_keep = log_mix(
+      p_low[i],
+      normal_interval_lprob(
+        lower_log, upper_log,
+        mu_i[i][1], sigma_i[i]
+      ),
+      normal_interval_lprob(
+        lower_log, upper_log,
+        mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    // Pr(20 <= Y < 110) under untruncated mixture
+    real log_fast = log_mix(
+      p_low[i],
+      normal_interval_lprob(
+        lower_log, fast_log,
+        mu_i[i][1], sigma_i[i]
+      ),
+      normal_interval_lprob(
+        lower_log, fast_log,
+        mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    int k_fast;
+
+    // Pr(Y < 110 | 20 <= Y <= 500)
+    p_fast_retained[i] = fmin(
+      1,
+      fmax(0, exp(log_fast - log_keep))
+    );
+
+    k_fast = binomial_rng(
+      n_i[i],
+      p_fast_retained[i]
+    );
+
+    total_fast_rep += k_fast;
+
+    if (k_fast == 0) {
+      n_always_slow_rep += 1;
+    } else if (k_fast == n_i[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+
+)-"
+
+# ------------------------------------------------------------
+# 3. Compile and fit separately from V1/V2
+# ------------------------------------------------------------
+
+model_file_20_500 <- file.path(
+  out_dir,
+  "hierarchical_i4_bounds20_500_centered.stan"
+)
+
+fit_file_20_500 <- file.path(
+  out_dir,
+  "hierarchical_i4_bounds20_500_centered_fit.rds"
+)
+
+writeLines(stan_code_20_500, model_file_20_500)
+
+if (file.exists(fit_file_20_500)) {
+
+  cat("Loading existing 20-500 ms fit.\n")
+  fit_hier_20_500 <- readRDS(fit_file_20_500)
+
+} else {
+
+  rstan::stanc(
+    file = model_file_20_500,
+    model_name = "hierarchical_i4_bounds20_500"
+  )
+
+  compiled_20_500 <- rstan::stan_model(
+    file = model_file_20_500,
+    model_name = "hierarchical_i4_bounds20_500"
+  )
+
+  fit_hier_20_500 <- rstan::sampling(
+    object = compiled_20_500,
+    data = stan_data_20_500,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = min(4L, parallel::detectCores()),
+    seed = 20261204,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  if (fit_hier_20_500@mode != 0L) {
+    stop("Sampling did not finish successfully.")
+  }
+
+  saveRDS(fit_hier_20_500, fit_file_20_500)
+}
+
+# ------------------------------------------------------------
+# 4. MCMC diagnostics
+# ------------------------------------------------------------
+
+main_pars_20_500 <- c(
+  "eta_pop", "tau_p", "m", "delta",
+  "tau_low", "tau_high",
+  "gamma0", "omega"
+)
+
+print(
+  fit_hier_20_500,
+  pars = main_pars_20_500,
+  probs = c(0.025, 0.5, 0.975)
+)
+
+sampler_20_500 <- rstan::get_sampler_params(
+  fit_hier_20_500,
+  inc_warmup = FALSE
+)
+
+all_leapfrog <- unlist(lapply(
+  sampler_20_500,
+  function(x) x[, "n_leapfrog__"]
+))
+
+n_div_20_500 <- sum(vapply(
+  sampler_20_500,
+  function(x) sum(x[, "divergent__"]),
+  numeric(1)
+))
+
+n_td_20_500 <- sum(vapply(
+  sampler_20_500,
+  function(x) sum(x[, "treedepth__"] >= 12),
+  numeric(1)
+))
+
+cat("\nDivergences:", n_div_20_500, "\n")
+cat("Treedepth hits:", n_td_20_500, "\n")
+cat("Total leapfrog steps:", sum(all_leapfrog), "\n")
+cat("Median leapfrog steps:", median(all_leapfrog), "\n")
+
+# ------------------------------------------------------------
+# 5. Posterior predictive comparison
+# ------------------------------------------------------------
+
+draws_20_500 <- rstan::extract(
+  fit_hier_20_500,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep"
+  )
+)
+
+ppc_20_500 <- data.frame(
+  category = c("Always slow", "Mixed", "Always fast"),
+  observed = c(
+    sum(observed_fast_i_20_500 == 0),
+    sum(
+      observed_fast_i_20_500 > 0 &
+        observed_fast_i_20_500 < n_i_20_500
+    ),
+    sum(observed_fast_i_20_500 == n_i_20_500)
+  ),
+  predicted_median = c(
+    median(draws_20_500$n_always_slow_rep),
+    median(draws_20_500$n_mixed_rep),
+    median(draws_20_500$n_always_fast_rep)
+  ),
+  predicted_lo = c(
+    quantile(draws_20_500$n_always_slow_rep, .025),
+    quantile(draws_20_500$n_mixed_rep, .025),
+    quantile(draws_20_500$n_always_fast_rep, .025)
+  ),
+  predicted_hi = c(
+    quantile(draws_20_500$n_always_slow_rep, .975),
+    quantile(draws_20_500$n_mixed_rep, .975),
+    quantile(draws_20_500$n_always_fast_rep, .975)
+  )
+)
+
+knitr::kable(
+  ppc_20_500,
+  digits = 2,
+  caption = "PPC: hierarchical DMM with 20-500 ms trimming"
+)
+
+cat(
+  "\nObserved fast intervals:",
+  sum(observed_fast_i_20_500),
+  "\nPredicted median:",
+  median(draws_20_500$total_fast_rep),
+  "\n"
+)
+
+
+```
+
+# Debugging
+
+Every transition after warmup was divergent, we suspect that this is a bug within the code
+
+
+```{r}
+
+# Test the actual custom Stan function.
+# No MCMC required.
+
+rstan::expose_stan_functions(model_file_20_500)
+
+cases <- data.frame(
+  mu_ms = c(2, 20, 50, 100, 200, 500, 5000),
+  sigma_log = c(0.5, 0.2, 0.3, 0.4, 0.4, 0.3, 0.5)
+)
+
+cases$stan_log_prob <- mapply(
+  function(ms, s) {
+    normal_interval_lprob(
+      log(20), log(500), log(ms), s
+    )
+  },
+  cases$mu_ms,
+  cases$sigma_log
+)
+
+# Independent R calculation of interval probability
+cases$r_prob <- mapply(
+  function(ms, s) {
+    mu <- log(ms)
+
+    if (mu < log(20)) {
+      pnorm(log(20), mu, s, lower.tail = FALSE) -
+        pnorm(log(500), mu, s, lower.tail = FALSE)
+    } else {
+      pnorm(log(500), mu, s) -
+        pnorm(log(20), mu, s)
+    }
+  },
+  cases$mu_ms,
+  cases$sigma_log
+)
+
+cases$r_log_prob <- log(cases$r_prob)
+
+cases$difference <- cases$stan_log_prob -
+                    cases$r_log_prob
+
+print(cases, digits = 8)
+
+```
+
+## Debugging each chain
+
+```{r}
+
+# ============================================================
+# Diagnose the 20-500 ms fit, chain by chain
+# ============================================================
+
+sp <- rstan::get_sampler_params(
+  fit_hier_20_500,
+  inc_warmup = FALSE
+)
+
+chain_diagnostics <- do.call(
+  rbind,
+  lapply(seq_along(sp), function(ch) {
+
+    x <- sp[[ch]]
+
+    data.frame(
+      chain = ch,
+      divergences = sum(x[, "divergent__"]),
+      mean_accept = mean(x[, "accept_stat__"]),
+      median_accept = median(x[, "accept_stat__"]),
+      step_size = median(x[, "stepsize__"]),
+      median_leapfrog = median(x[, "n_leapfrog__"]),
+      median_treedepth = median(x[, "treedepth__"]),
+      median_energy = median(x[, "energy__"])
+    )
+  })
+)
+
+print(chain_diagnostics, digits = 5)
+
+# Were chains essentially frozen?
+rstan::traceplot(
+  fit_hier_20_500,
+  pars = c(
+    "eta_pop", "tau_p", "m",
+    "delta", "gamma0", "omega"
+  ),
+  inc_warmup = FALSE
+)
+
+```
+
+From the traceplots, it is clear that we have a catastrophic fit failure. There is no convergence whatsoever.
+
+## Inspecting acceptance and step sizes
+
+```{r}
+
+sp <- rstan::get_sampler_params(
+  fit_hier_20_500,
+  inc_warmup = FALSE
+)
+
+diagnostics <- do.call(rbind, lapply(seq_along(sp), function(i) {
+  x <- sp[[i]]
+
+  data.frame(
+    chain = i,
+    mean_accept = mean(x[, "accept_stat__"]),
+    median_accept = median(x[, "accept_stat__"]),
+    step_size = median(x[, "stepsize__"]),
+    median_leapfrog = median(x[, "n_leapfrog__"]),
+    divergences = sum(x[, "divergent__"])
+  )
+}))
+
+print(diagnostics, digits = 6)
+```
+
+## Inspecting gradients
+
+```{r, eval=FALSE}
+
+# Gradient diagnostic for the existing failed fit
+
+# Retrieve the final saved state of chain 1
+state <- rstan::get_inits(
+  fit_hier_20_500,
+  iter = 3000
+)[[1]]
+
+# Convert to Stan's unconstrained parameter coordinates
+u <- rstan::unconstrain_pars(
+  fit_hier_20_500,
+  state
+)
+
+# Stan's analytic/autodiff gradient
+g <- rstan::grad_log_prob(
+  fit_hier_20_500,
+  u
+)
+
+cat("Log density:",
+    rstan::log_prob(fit_hier_20_500, u), "\n")
+cat("All gradients finite:", all(is.finite(g)), "\n")
+cat("Maximum absolute gradient:", max(abs(g)), "\n")
+
+# Check a few coordinates using central finite differences
+idx <- unique(round(seq(
+  1, length(u), length.out = 12
+)))
+
+h <- 1e-5
+
+check <- do.call(rbind, lapply(idx, function(k) {
+
+  plus <- minus <- u
+  plus[k] <- plus[k] + h
+  minus[k] <- minus[k] - h
+
+  numeric_grad <- (
+    rstan::log_prob(fit_hier_20_500, plus) -
+    rstan::log_prob(fit_hier_20_500, minus)
+  ) / (2 * h)
+
+  data.frame(
+    coordinate = k,
+    stan_gradient = g[k],
+    numerical_gradient = numeric_grad,
+    absolute_difference = abs(g[k] - numeric_grad)
+  )
+}))
+
+print(check, digits = 6)
+
+```
+
+## Removing truncation normalization
+
+In the next revision of Model V1, we exclude potentially unreliable keystroke intervals outside the 20–500 ms range. Unlike the previous truncated-likelihood approach, we treat the retained observations as valid measurements and fit the original hierarchical Gaussian mixture likelihood without truncation normalization. 
+
+```{r}
+
+# ============================================================
+# V1C: CLEANED DATA + ORDINARY MIXTURE LIKELIHOOD
+#
+# Keep observations between 20 and 500 ms.
+# Same centered hierarchical model and priors as V1.
+# NO truncation normalization in the likelihood.
+#
+# Saves a separate fit; does not overwrite V1/V2.
+# ============================================================
+
+library(rstan)
+
+stopifnot(exists("action"), exists("out_dir"))
+
+# ------------------------------------------------------------
+# 1. Prepare cleaned data
+# ------------------------------------------------------------
+
+lower_ms <- 20
+upper_ms <- 500
+fast_threshold_ms <- 110
+
+# Preserve the original complete-attempt requirement
+valid <- Reduce(
+  `&`,
+  lapply(action[paste0("log_pp_", 1:5)], is.finite)
+)
+
+action_valid <- action[valid, , drop = FALSE]
+
+retained_clean <- action_valid[
+  action_valid$log_pp_4 >= log(lower_ms) &
+    action_valid$log_pp_4 <= log(upper_ms),
+  ,
+  drop = FALSE
+]
+
+retained_clean$participant_id <- factor(
+  as.character(retained_clean$participant_id)
+)
+
+participant_ids_clean <- levels(
+  retained_clean$participant_id
+)
+
+pid_clean <- as.integer(
+  retained_clean$participant_id
+)
+
+n_i_clean <- tabulate(
+  pid_clean,
+  nbins = length(participant_ids_clean)
+)
+
+observed_fast_i_clean <- tabulate(
+  pid_clean[
+    retained_clean$log_pp_4 < log(fast_threshold_ms)
+  ],
+  nbins = length(n_i_clean)
+)
+
+stan_data_clean <- list(
+  N = as.integer(nrow(retained_clean)),
+  I = as.integer(length(n_i_clean)),
+  pid = as.integer(pid_clean),
+  n_i = as.integer(n_i_clean),
+  y = as.numeric(retained_clean$log_pp_4),
+  lower_log = as.numeric(log(lower_ms)),
+  upper_log = as.numeric(log(upper_ms)),
+  fast_log = as.numeric(log(fast_threshold_ms))
+)
+
+stopifnot(
+  stan_data_clean$N > 0,
+  all(n_i_clean > 0),
+  stan_data_clean$I == 85
+)
+
+cat("Retained observations:", stan_data_clean$N, "\n")
+cat("Participants:", stan_data_clean$I, "\n")
+cat(
+  "Removed observations:",
+  nrow(action_valid) - stan_data_clean$N,
+  "\n"
+)
+
+# ------------------------------------------------------------
+# 2. Stan model
+# ------------------------------------------------------------
+
+
+stan_code_clean <- r"-(
+
+data {
+  int<lower=1> N;
+  int<lower=1> I;
+
+  array[N] int<lower=1, upper=I> pid;
+  array[I] int<lower=1> n_i;
+
+  vector[N] y;
+
+  // Used only for posterior predictive checks
+  real lower_log;
+  real upper_log;
+  real fast_log;
+}
+
+parameters {
+
+  // Mixture probability hierarchy (non-centered)
+  real eta_pop;
+  real<lower=0> tau_p;
+  vector[I] eta_raw;
+
+  // Population component locations
+  real m;
+  real<lower=0> delta;
+
+  real<lower=0> tau_low;
+  real<lower=0> tau_high;
+
+  // Participant-specific ordered means (centered)
+  array[I] ordered[2] mu_i;
+
+  // Residual SD hierarchy (non-centered)
+  real gamma0;
+  real<lower=0> omega;
+  vector[I] sigma_raw;
+}
+
+transformed parameters {
+
+  real mu_low_pop = m - 0.5 * delta;
+  real mu_high_pop = m + 0.5 * delta;
+
+  vector<lower=0, upper=1>[I] p_low;
+  vector<lower=0>[I] sigma_i;
+
+  for (i in 1:I) {
+
+    p_low[i] = inv_logit(
+      eta_pop + tau_p * eta_raw[i]
+    );
+
+    sigma_i[i] = exp(
+      gamma0 + omega * sigma_raw[i]
+    );
+  }
+}
+
+model {
+
+  // --------------------------------------------------------
+  // 1. Hyperpriors: identical to V1
+  // --------------------------------------------------------
+
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+
+  tau_low ~ normal(0, 0.30);
+  tau_high ~ normal(0, 0.30);
+
+  eta_pop ~ normal(0, 1.5);
+  tau_p ~ normal(0, 1.5);
+  eta_raw ~ std_normal();
+
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);
+  sigma_raw ~ std_normal();
+
+  // --------------------------------------------------------
+  // 2. Ordered participant component means
+  // --------------------------------------------------------
+
+  for (i in 1:I) {
+
+    target += normal_lpdf(
+      mu_i[i][1] | mu_low_pop, tau_low
+    );
+
+    target += normal_lpdf(
+      mu_i[i][2] | mu_high_pop, tau_high
+    );
+  }
+
+  // Normalize the ordered hierarchical prior
+  target += -I * normal_lcdf(
+    0 | mu_low_pop - mu_high_pop,
+    sqrt(square(tau_low) + square(tau_high))
+  );
+
+  // --------------------------------------------------------
+  // 3. Ordinary two-Gaussian mixture likelihood
+  //
+  // Observations outside 20-500 ms were excluded
+  // during preprocessing.
+  //
+  // No truncation normalization is applied.
+  // --------------------------------------------------------
+
+  for (j in 1:N) {
+
+    int i = pid[j];
+
+    target += log_mix(
+      p_low[i],
+      normal_lpdf(
+        y[j] | mu_i[i][1], sigma_i[i]
+      ),
+      normal_lpdf(
+        y[j] | mu_i[i][2], sigma_i[i]
+      )
+    );
+  }
+}
+
+generated quantities {
+
+  vector<lower=0, upper=1>[I] p_fast_retained;
+  vector<lower=0, upper=1>[I] p_keep;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+  int<lower=0> total_fast_rep = 0;
+
+  for (i in 1:I) {
+
+    // ------------------------------------------------------
+    // Probability of being within the cleaning bounds
+    // ------------------------------------------------------
+
+    real keep_low = fmax(
+      0,
+      normal_cdf(
+        upper_log | mu_i[i][1], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | mu_i[i][1], sigma_i[i]
+      )
+    );
+
+    real keep_high = fmax(
+      0,
+      normal_cdf(
+        upper_log | mu_i[i][2], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    // ------------------------------------------------------
+    // Probability of an interval between 20 and 110 ms
+    // ------------------------------------------------------
+
+    real fast_low = fmax(
+      0,
+      normal_cdf(
+        fast_log | mu_i[i][1], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | mu_i[i][1], sigma_i[i]
+      )
+    );
+
+    real fast_high = fmax(
+      0,
+      normal_cdf(
+        fast_log | mu_i[i][2], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | mu_i[i][2], sigma_i[i]
+      )
+    );
+
+    real prob_fast;
+    int k_fast;
+
+    p_keep[i] =
+      p_low[i] * keep_low +
+      (1 - p_low[i]) * keep_high;
+
+    prob_fast =
+      p_low[i] * fast_low +
+      (1 - p_low[i]) * fast_high;
+
+    // ------------------------------------------------------
+    // Conditional predictive probabilities for PPC
+    //
+    // Conditioning is only for comparing predictions
+    // to the cleaned dataset.
+    // It is NOT part of the fitted likelihood.
+    // ------------------------------------------------------
+
+    p_fast_retained[i] = fmin(
+      1,
+      fmax(
+        0,
+        prob_fast / fmax(p_keep[i], 1e-12)
+      )
+    );
+
+    k_fast = binomial_rng(
+      n_i[i],
+      p_fast_retained[i]
+    );
+
+    total_fast_rep += k_fast;
+
+    if (k_fast == 0) {
+
+      n_always_slow_rep += 1;
+
+    } else if (k_fast == n_i[i]) {
+
+      n_always_fast_rep += 1;
+
+    } else {
+
+      n_mixed_rep += 1;
+
+    }
+  }
+}
+
+)-"
+
+
+# ------------------------------------------------------------
+# 3. Compile and fit
+# ------------------------------------------------------------
+
+model_file_clean <- file.path(
+  out_dir,
+  "hierarchical_i4_clean20_500_v1.stan"
+)
+
+fit_file_clean <- file.path(
+  out_dir,
+  "hierarchical_i4_clean20_500_v1_fit.rds"
+)
+
+writeLines(stan_code_clean, model_file_clean)
+
+# Syntax check
+invisible(rstan::stanc(
+  file = model_file_clean,
+  model_name = "hierarchical_i4_clean20_500_v1"
+))
+
+cat("Stan syntax check passed.\n")
+
+if (file.exists(fit_file_clean)) {
+
+  cat("Loading existing cleaned-data fit.\n")
+  fit_hier_clean <- readRDS(fit_file_clean)
+
+} else {
+
+  compiled_clean <- rstan::stan_model(
+    file = model_file_clean,
+    model_name = "hierarchical_i4_clean20_500_v1"
+  )
+
+  fit_hier_clean <- rstan::sampling(
+    object = compiled_clean,
+    data = stan_data_clean,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = min(4L, parallel::detectCores()),
+    seed = 20261204,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  if (fit_hier_clean@mode != 0L) {
+    stop("Sampling failed.")
+  }
+
+  saveRDS(fit_hier_clean, fit_file_clean)
+}
+
+# ------------------------------------------------------------
+# 4. Convergence diagnostics
+# ------------------------------------------------------------
+
+main_pars_clean <- c(
+  "eta_pop", "tau_p", "m", "delta",
+  "tau_low", "tau_high",
+  "gamma0", "omega",
+  "mu_low_pop", "mu_high_pop"
+)
+
+print(
+  fit_hier_clean,
+  pars = main_pars_clean,
+  probs = c(0.025, 0.5, 0.975)
+)
+
+sp_clean <- rstan::get_sampler_params(
+  fit_hier_clean,
+  inc_warmup = FALSE
+)
+
+leapfrog_clean <- unlist(lapply(
+  sp_clean,
+  function(x) x[, "n_leapfrog__"]
+))
+
+n_div_clean <- sum(vapply(
+  sp_clean,
+  function(x) sum(x[, "divergent__"]),
+  numeric(1)
+))
+
+n_td_clean <- sum(vapply(
+  sp_clean,
+  function(x) sum(x[, "treedepth__"] >= 12),
+  numeric(1)
+))
+
+cat("\nDivergences:", n_div_clean, "\n")
+cat("Treedepth hits:", n_td_clean, "\n")
+cat("Total leapfrog steps:", sum(leapfrog_clean), "\n")
+cat("Median leapfrog steps:", median(leapfrog_clean), "\n")
+
+# ------------------------------------------------------------
+# 5. Posterior predictive checks
+# ------------------------------------------------------------
+
+draws_clean <- rstan::extract(
+  fit_hier_clean,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep",
+    "p_keep"
+  )
+)
+
+ppc_clean <- data.frame(
+  category = c("Always slow", "Mixed", "Always fast"),
+
+  observed = c(
+    sum(observed_fast_i_clean == 0),
+    sum(
+      observed_fast_i_clean > 0 &
+      observed_fast_i_clean < n_i_clean
+    ),
+    sum(observed_fast_i_clean == n_i_clean)
+  ),
+
+  predicted_median = c(
+    median(draws_clean$n_always_slow_rep),
+    median(draws_clean$n_mixed_rep),
+    median(draws_clean$n_always_fast_rep)
+  ),
+
+  predicted_lo = c(
+    quantile(draws_clean$n_always_slow_rep, 0.025),
+    quantile(draws_clean$n_mixed_rep, 0.025),
+    quantile(draws_clean$n_always_fast_rep, 0.025)
+  ),
+
+  predicted_hi = c(
+    quantile(draws_clean$n_always_slow_rep, 0.975),
+    quantile(draws_clean$n_mixed_rep, 0.975),
+    quantile(draws_clean$n_always_fast_rep, 0.975)
+  )
+)
+
+knitr::kable(
+  ppc_clean,
+  digits = 2,
+  caption = "PPC for cleaned 20-500 ms observations"
+)
+
+cat(
+  "\nObserved fast intervals:",
+  sum(observed_fast_i_clean),
+  "\nPredicted median:",
+  median(draws_clean$total_fast_rep),
+  "\n"
+)
+
+# Check how much probability the fitted model assigns
+# to the interval retained by our data-cleaning rule.
+#
+# If p_keep is very small, the ordinary likelihood
+# may still put substantial mass on excluded timings.
+
+participant_keep <- apply(
+  draws_clean$p_keep,
+  2,
+  median
+)
+
+cat(
+  "\nSummary of participant retention probabilities:\n"
+)
+
+print(summary(participant_keep))
+
+cat(
+  "Participants with median p_keep below 0.90:",
+  sum(participant_keep < 0.90),
+  "\n"
+)
+
+```
+
+## Trace plot diagnosis
+
+```{r}
+
+
+# Focus on the parameters with the worst mixing
+rstan::traceplot(
+  fit_hier_clean,
+  pars = c(
+    "tau_p", "m", "delta",
+    "tau_high", "mu_high_pop"
+  ),
+  inc_warmup = FALSE
+)
+
+# Numerical summary by chain
+a <- rstan::extract(
+  fit_hier_clean,
+  pars = c("tau_p", "m", "delta", "tau_high"),
+  permuted = FALSE
+)
+
+apply(a, c(2, 3), median)
+
+```
+
+Observing the trace plots, it looks as if the chains are starting to mix. So we will simply run the chains for longer and see if the $\hat{r}$ improves.
+
+## More iterations
+
+In this experiment, we will run the chains for longer, using 2,000 warmup iterations followed by 8,000 sampling iterations per chain. We expect the additional iterations to improve mixing. However, we remain pessimistic about substantial improvement in $\tau_p$.
+
+```{r, eval = FALSE}
+
+# Longer run: same cleaned-data model
+# Reuses the compiled Stan model; starts new chains.
+
+fit_hier_clean_long <- rstan::stan(
+  fit = fit_hier_clean,
+  data = stan_data_clean,
+  chains = 4,
+  iter = 8000,
+  warmup = 2000,
+  cores = min(4L, parallel::detectCores()),
+  seed = 20261208,
+  control = list(
+    adapt_delta = 0.98,
+    max_treedepth = 12
+  ),
+  refresh = 500
+)
+
+saveRDS(
+  fit_hier_clean_long,
+  file.path(out_dir, "hierarchical_i4_clean_long_fit.rds")
+)
+
+print(
+  fit_hier_clean_long,
+  pars = c(
+    "eta_pop", "tau_p", "m", "delta",
+    "tau_low", "tau_high", "gamma0", "omega"
+  )
+)
+
+rstan::traceplot(
+  fit_hier_clean_long,
+  pars = c("tau_p", "m", "delta", "tau_high")
+)
+
+```
+
+Increasing the number of sampling iterations substantially improved convergence in the cleaned-data hierarchical DMM. The trace plots showed considerably greater overlap between chains. Nevertheless, $\tau_p$ remained poorly mixed despite 24,000 post-warmup draws. 
+
+## Is the chain getting stuck?
+
+```{r, eval = FALSE}
+
+# Compare early versus late sampling behaviour of tau_p
+# No new MCMC required
+
+a <- rstan::extract(
+  fit_hier_clean_long,
+  pars = "tau_p",
+  permuted = FALSE
+)
+
+tau_draws <- a[, , "tau_p"]
+
+half <- nrow(tau_draws) %/% 2
+
+comparison_tau <- data.frame(
+  chain = 1:ncol(tau_draws),
+  first_half_median = apply(
+    tau_draws[1:half, , drop = FALSE],
+    2, median
+  ),
+  second_half_median = apply(
+    tau_draws[(half + 1):nrow(tau_draws), , drop = FALSE],
+    2, median
+  )
+)
+
+print(comparison_tau, digits = 3)
+
+```
+
+Clearly, chain 2 got stuck.
+
+## Comparing leapfrogs
+
+```{r, eval = FALSE}
+
+# Compare computational workload by chain
+
+sp <- rstan::get_sampler_params(
+  fit_hier_clean_long,
+  inc_warmup = FALSE
+)
+
+work <- do.call(rbind, lapply(seq_along(sp), function(i) {
+  x <- sp[[i]]
+
+  data.frame(
+    chain = i,
+    total_leapfrog = sum(x[, "n_leapfrog__"]),
+    median_leapfrog = median(x[, "n_leapfrog__"]),
+    step_size = median(x[, "stepsize__"]),
+    divergences = sum(x[, "divergent__"])
+  )
+}))
+
+print(work)
+
+# Actual elapsed time by chain:
+rstan::get_elapsed_time(fit_hier_clean_long)
+
+```
+
+## Why is $\tau_P$ so difficult to estimate
+
+1. are most participant-specific probabilities close to $1$?
+
+2. Does $\tau_p$ trade off against the component means or their separation? In other words, does the model struggle to distinguish between competing explanations of the observed typing patterns? 
+
+```{r, eval = FALSE}
+
+# ============================================================
+# INVESTIGATING WEAK IDENTIFICATION OF tau_p
+# Existing long fit: no new MCMC required
+# ============================================================
+
+library(rstan)
+
+stopifnot(
+  exists("fit_hier_clean_long"),
+  exists("participant_ids_clean")
+)
+
+# Preserve chain identity and iteration order
+draws <- rstan::extract(
+  fit_hier_clean_long,
+  pars = c(
+    "eta_pop", "tau_p", "m", "delta",
+    "tau_low", "tau_high",
+    "p_low", "mu_i"
+  ),
+  permuted = FALSE
+)
+
+n_iter <- dim(draws)[1]
+n_chains <- dim(draws)[2]
+n_person <- length(participant_ids_clean)
+
+par_names <- dimnames(draws)[[3]]
+indices <- seq_len(n_person)
+
+p_names <- sprintf("p_low[%d]", indices)
+low_names <- sprintf("mu_i[%d,1]", indices)
+high_names <- sprintf("mu_i[%d,2]", indices)
+
+stopifnot(all(c(
+  p_names, low_names, high_names,
+  "tau_p", "eta_pop", "m", "delta"
+) %in% par_names))
+
+# ------------------------------------------------------------
+# 1. How close are participants' mixture weights to 1?
+# ------------------------------------------------------------
+
+saturation_results <- list()
+dependency_results <- list()
+
+for (ch in seq_len(n_chains)) {
+
+  # Each matrix: iterations x participants
+  p <- matrix(
+    draws[, ch, p_names, drop = FALSE],
+    nrow = n_iter
+  )
+
+  mu_low <- matrix(
+    draws[, ch, low_names, drop = FALSE],
+    nrow = n_iter
+  )
+
+  mu_high <- matrix(
+    draws[, ch, high_names, drop = FALSE],
+    nrow = n_iter
+  )
+
+  tau <- draws[, ch, "tau_p"]
+  eta <- draws[, ch, "eta_pop"]
+  delta <- draws[, ch, "delta"]
+  m <- draws[, ch, "m"]
+  tau_high <- draws[, ch, "tau_high"]
+
+  # Participant-level properties at each posterior draw
+  n_p_above_95 <- rowSums(p > 0.95)
+  n_p_above_99 <- rowSums(p > 0.99)
+  n_p_below_50 <- rowSums(p < 0.50)
+
+  # Average separation of individual component means
+  average_gap <- rowMeans(mu_high - mu_low)
+
+  # Average participant mixture expectation on LOG scale
+  average_log_mean <- rowMeans(
+    p * mu_low + (1 - p) * mu_high
+  )
+
+  saturation_results[[ch]] <- data.frame(
+    chain = ch,
+    median_tau_p = median(tau),
+    median_population_p = median(plogis(eta)),
+    median_n_p_above_95 = median(n_p_above_95),
+    median_n_p_above_99 = median(n_p_above_99),
+    median_n_p_below_50 = median(n_p_below_50)
+  )
+
+  # Within-chain correlations only.
+  # Avoid pooling non-converged chains.
+  dependency_results[[ch]] <- data.frame(
+    chain = ch,
+    cor_tau_delta = cor(
+      tau, delta, method = "spearman"
+    ),
+    cor_tau_m = cor(
+      tau, m, method = "spearman"
+    ),
+    cor_tau_tau_high = cor(
+      tau, tau_high, method = "spearman"
+    ),
+    cor_tau_average_gap = cor(
+      tau, average_gap, method = "spearman"
+    ),
+    cor_tau_average_log_mean = cor(
+      tau, average_log_mean, method = "spearman"
+    )
+  )
+}
+
+saturation_table <- do.call(
+  rbind, saturation_results
+)
+
+dependency_table <- do.call(
+  rbind, dependency_results
+)
+
+cat("\nMIXTURE WEIGHT SATURATION BY CHAIN\n")
+
+knitr::kable(
+  saturation_table,
+  digits = 3
+)
+
+cat("\nWITHIN-CHAIN POSTERIOR DEPENDENCIES\n")
+
+knitr::kable(
+  dependency_table,
+  digits = 3
+)
+
+# ------------------------------------------------------------
+# 2. Which participants have unstable mixture probabilities?
+# ------------------------------------------------------------
+
+p_by_chain <- sapply(
+  seq_len(n_chains),
+  function(ch) {
+    vapply(
+      p_names,
+      function(nm) median(draws[, ch, nm]),
+      numeric(1)
+    )
+  }
+)
+
+colnames(p_by_chain) <- paste0(
+  "chain_", seq_len(n_chains)
+)
+
+participant_p_comparison <- data.frame(
+  participant = participant_ids_clean,
+  p_by_chain,
+  chain_median_range = apply(
+    p_by_chain, 1,
+    function(x) diff(range(x))
+  )
+)
+
+participant_p_comparison <-
+  participant_p_comparison[
+    order(
+      -participant_p_comparison$chain_median_range
+    ),
+  ]
+
+cat("\nLARGEST BETWEEN-CHAIN DISAGREEMENTS IN p_i\n")
+
+knitr::kable(
+  head(participant_p_comparison, 12),
+  digits = 3
+)
+
+# ------------------------------------------------------------
+# 3. Visualize tau_p versus delta, by chain
+# ------------------------------------------------------------
+
+old_par <- par(mfrow = c(1, 2))
+
+tau_all <- draws[, , "tau_p"]
+delta_all <- draws[, , "delta"]
+m_all <- draws[, , "m"]
+
+cols <- c(
+  "steelblue", "darkorange",
+  "purple", "forestgreen"
+)
+
+plot(
+  NA,
+  xlim = range(tau_all),
+  ylim = range(delta_all),
+  xlab = "tau_p",
+  ylab = "delta",
+  main = "Mixture variation vs separation"
+)
+
+for (ch in seq_len(n_chains)) {
+  points(
+    tau_all[, ch],
+    delta_all[, ch],
+    col = adjustcolor(cols[ch], alpha.f = 0.08),
+    pch = 16,
+    cex = 0.3
+  )
+}
+
+plot(
+  NA,
+  xlim = range(tau_all),
+  ylim = range(m_all),
+  xlab = "tau_p",
+  ylab = "m",
+  main = "Mixture variation vs location"
+)
+
+for (ch in seq_len(n_chains)) {
+  points(
+    tau_all[, ch],
+    m_all[, ch],
+    col = adjustcolor(cols[ch], alpha.f = 0.08),
+    pch = 16,
+    cex = 0.3
+  )
+}
+
+par(old_par)
+
+```
+
+Further diagnostics suggest that the difficulty in estimating $\tau_p$ may be partly explained by the concentration of participant-specific mixture probabilities $p_{\mathrm{low},i}$ near 1. For many participants, nearly all observations are assigned to the lower-mean component, leaving relatively little information about the frequency of the higher-mean component. 
+
+## Participant level mixture model
+
+In light of the latest diagnostics, we are making a substantial change to the model.
+
+The new model says that each participant has a unimodal Normal distribution on the log-timing scale, while the population distribution of participant means can be bimodal.
+
+```{r}
+
+# ============================================================
+# PARTICIPANT-LEVEL DMM
+# One Gaussian distribution per participant
+# Two population groups of participant means
+# Cleaned data: 20-500 ms
+# Ordinary likelihood (no truncation normalization)
+# ============================================================
+
+library(rstan)
+
+stopifnot(
+  exists("retained_clean"),
+  exists("pid_clean"),
+  exists("n_i_clean"),
+  exists("out_dir")
+)
+
+# ------------------------------------------------------------
+# 1. Participant-level sufficient statistics
+# ------------------------------------------------------------
+
+I <- length(n_i_clean)
+
+y_by_person <- split(
+  retained_clean$log_pp_4,
+  factor(pid_clean, levels = seq_len(I))
+)
+
+stopifnot(
+  length(y_by_person) == I,
+  all(lengths(y_by_person) == n_i_clean),
+  all(n_i_clean > 0)
+)
+
+y_bar <- vapply(y_by_person, mean, numeric(1))
+
+sse <- vapply(
+  y_by_person,
+  function(x) sum((x - mean(x))^2),
+  numeric(1)
+)
+
+stan_data_person <- list(
+  I = as.integer(I),
+  n_i = as.integer(n_i_clean),
+  y_bar = as.numeric(y_bar),
+  sse = as.numeric(sse),
+  lower_log = log(20),
+  upper_log = log(500),
+  fast_log = log(110)
+)
+
+# ------------------------------------------------------------
+# 2. Stan model
+# ------------------------------------------------------------
+
+stan_code_person <- r"-(
+
+data {
+  int<lower=1> I;
+  array[I] int<lower=1> n_i;
+
+  vector[I] y_bar;
+  vector<lower=0>[I] sse;
+
+  // Used in posterior predictive checks only
+  real lower_log;
+  real upper_log;
+  real fast_log;
+}
+
+parameters {
+
+  // Population mixture probability
+  real<lower=0, upper=1> pi_fast;
+
+  // Ordered population component centers
+  real m;
+  real<lower=0> delta;
+
+  // Between-participant variability within groups
+  real<lower=0> tau_mu;
+
+  // Participant-specific residual SD hierarchy
+  real gamma0;
+  real<lower=0> omega;
+  vector[I] sigma_raw;
+}
+
+transformed parameters {
+
+  real mu_fast_pop = m - 0.5 * delta;
+  real mu_slow_pop = m + 0.5 * delta;
+
+  vector<lower=0>[I] sigma_i;
+
+  for (i in 1:I) {
+    sigma_i[i] = exp(
+      gamma0 + omega * sigma_raw[i]
+    );
+  }
+}
+
+model {
+
+  // Population priors
+  m ~ normal(log(120), 0.4);
+  delta ~ normal(0, 0.65);
+
+  tau_mu ~ normal(0, 0.30);
+  pi_fast ~ beta(2, 2);
+
+  // Residual SD priors
+  gamma0 ~ normal(log(0.35), 0.45);
+  omega ~ normal(0, 0.40);
+  sigma_raw ~ std_normal();
+
+  // One Gaussian within each participant.
+  //
+  // Individual means and group indicators are
+  // integrated out analytically.
+  //
+  // Each person's likelihood depends on:
+  //   n_i, sample mean, and within-person SSE.
+
+  for (i in 1:I) {
+
+    real sig2 = square(sigma_i[i]);
+
+    real marginal_sd = sqrt(
+      square(tau_mu) + sig2 / n_i[i]
+    );
+
+    real common_lp =
+      -0.5 * (n_i[i] - 1) * log(2 * pi())
+      - (n_i[i] - 1) * log(sigma_i[i])
+      - 0.5 * log(n_i[i])
+      - sse[i] / (2 * sig2);
+
+    // Mixture is applied ONCE per participant,
+    // not once per keystroke observation.
+
+    target += common_lp + log_mix(
+      pi_fast,
+      normal_lpdf(
+        y_bar[i] | mu_fast_pop, marginal_sd
+      ),
+      normal_lpdf(
+        y_bar[i] | mu_slow_pop, marginal_sd
+      )
+    );
+  }
+}
+
+generated quantities {
+
+  // Posterior probability participant belongs
+  // to the fast population group
+  vector<lower=0, upper=1>[I] pr_fast_group;
+
+  // Replicated individual mean for PPC
+  vector[I] theta_rep;
+
+  vector<lower=0, upper=1>[I] p_fast_clean_rep;
+
+  int<lower=0> n_always_slow_rep = 0;
+  int<lower=0> n_mixed_rep = 0;
+  int<lower=0> n_always_fast_rep = 0;
+  int<lower=0> total_fast_rep = 0;
+
+  for (i in 1:I) {
+
+    real sig2 = square(sigma_i[i]);
+    real tau2 = square(tau_mu);
+
+    real marginal_sd = sqrt(
+      tau2 + sig2 / n_i[i]
+    );
+
+    real lp_fast = normal_lpdf(
+      y_bar[i] | mu_fast_pop, marginal_sd
+    );
+
+    real lp_slow = normal_lpdf(
+      y_bar[i] | mu_slow_pop, marginal_sd
+    );
+
+    // Posterior group-membership probability
+    pr_fast_group[i] = inv_logit(
+      logit(pi_fast) + lp_fast - lp_slow
+    );
+
+    // Conditional posterior for individual mean
+    real denom = sig2 + n_i[i] * tau2;
+
+    real theta_var = tau2 * sig2 / denom;
+
+    real theta_fast_mean =
+      (sig2 * mu_fast_pop +
+       n_i[i] * tau2 * y_bar[i]) / denom;
+
+    real theta_slow_mean =
+      (sig2 * mu_slow_pop +
+       n_i[i] * tau2 * y_bar[i]) / denom;
+
+    // Draw a latent group and individual mean
+    // for posterior predictive simulation
+    int z_fast = bernoulli_rng(pr_fast_group[i]);
+
+    if (z_fast == 1) {
+      theta_rep[i] = normal_rng(
+        theta_fast_mean, sqrt(theta_var)
+      );
+    } else {
+      theta_rep[i] = normal_rng(
+        theta_slow_mean, sqrt(theta_var)
+      );
+    }
+
+    // Conditional PPC for the observed
+    // 20-500 ms range.
+    //
+    // These bounds are NOT used in the likelihood.
+
+    real p_keep =
+      normal_cdf(
+        upper_log | theta_rep[i], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | theta_rep[i], sigma_i[i]
+      );
+
+    real p_fast =
+      normal_cdf(
+        fast_log | theta_rep[i], sigma_i[i]
+      ) -
+      normal_cdf(
+        lower_log | theta_rep[i], sigma_i[i]
+      );
+
+    int k_fast;
+
+    p_fast_clean_rep[i] = fmin(
+      1,
+      fmax(0, p_fast / fmax(p_keep, 1e-12))
+    );
+
+    k_fast = binomial_rng(
+      n_i[i], p_fast_clean_rep[i]
+    );
+
+    total_fast_rep += k_fast;
+
+    if (k_fast == 0) {
+      n_always_slow_rep += 1;
+    } else if (k_fast == n_i[i]) {
+      n_always_fast_rep += 1;
+    } else {
+      n_mixed_rep += 1;
+    }
+  }
+}
+
+)-"
+
+# ------------------------------------------------------------
+# 3. Compile and fit
+# ------------------------------------------------------------
+
+model_file_person <- file.path(
+  out_dir,
+  "participant_DMM_clean20_500.stan"
+)
+
+fit_file_person <- file.path(
+  out_dir,
+  "participant_DMM_clean20_500_fit.rds"
+)
+
+writeLines(stan_code_person, model_file_person)
+
+invisible(rstan::stanc(
+  file = model_file_person,
+  model_name = "participant_DMM_clean20_500"
+))
+
+cat("Stan syntax check passed.\n")
+
+if (file.exists(fit_file_person)) {
+
+  fit_person <- readRDS(fit_file_person)
+
+} else {
+
+  compiled_person <- rstan::stan_model(
+    file = model_file_person,
+    model_name = "participant_DMM_clean20_500"
+  )
+
+  fit_person <- rstan::sampling(
+    object = compiled_person,
+    data = stan_data_person,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = min(4L, parallel::detectCores()),
+    seed = 20261207,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  if (fit_person@mode != 0L) {
+    stop("Sampling failed.")
+  }
+
+  saveRDS(fit_person, fit_file_person)
+}
+
+# ------------------------------------------------------------
+# 4. Convergence diagnostics
+# ------------------------------------------------------------
+
+pars_person <- c(
+  "pi_fast", "m", "delta",
+  "tau_mu", "gamma0", "omega",
+  "mu_fast_pop", "mu_slow_pop"
+)
+
+print(
+  fit_person,
+  pars = pars_person,
+  probs = c(0.025, 0.5, 0.975)
+)
+
+sp_person <- rstan::get_sampler_params(
+  fit_person,
+  inc_warmup = FALSE
+)
+
+cat(
+  "Divergences:",
+  sum(vapply(
+    sp_person,
+    function(x) sum(x[, "divergent__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Treedepth hits:",
+  sum(vapply(
+    sp_person,
+    function(x) sum(x[, "treedepth__"] >= 12),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Total leapfrog steps:",
+  sum(vapply(
+    sp_person,
+    function(x) sum(x[, "n_leapfrog__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+rstan::traceplot(
+  fit_person,
+  pars = c(
+    "pi_fast", "m", "delta",
+    "tau_mu", "gamma0", "omega"
+  )
+)
+
+# ------------------------------------------------------------
+# 5. Posterior predictive checks
+# ------------------------------------------------------------
+
+d <- rstan::extract(
+  fit_person,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep"
+  )
+)
+
+ppc_person <- data.frame(
+  category = c(
+    "Always slow", "Mixed", "Always fast"
+  ),
+  observed = c(
+    sum(observed_fast_i_clean == 0),
+    sum(
+      observed_fast_i_clean > 0 &
+      observed_fast_i_clean < n_i_clean
+    ),
+    sum(observed_fast_i_clean == n_i_clean)
+  ),
+  predicted_median = c(
+    median(d$n_always_slow_rep),
+    median(d$n_mixed_rep),
+    median(d$n_always_fast_rep)
+  ),
+  predicted_lo = c(
+    quantile(d$n_always_slow_rep, 0.025),
+    quantile(d$n_mixed_rep, 0.025),
+    quantile(d$n_always_fast_rep, 0.025)
+  ),
+  predicted_hi = c(
+    quantile(d$n_always_slow_rep, 0.975),
+    quantile(d$n_mixed_rep, 0.975),
+    quantile(d$n_always_fast_rep, 0.975)
+  )
+)
+
+knitr::kable(
+  ppc_person,
+  digits = 2,
+  caption = "Participant-level DMM posterior predictive checks"
+)
+
+cat(
+  "Observed total fast intervals:",
+  sum(observed_fast_i_clean),
+  "\nPredicted median:",
+  median(d$total_fast_rep),
+  "\n"
+)
+
+
+```
+
+## Model documentation
+
+We will now document the model in detail, since the $\hat r$ and traceplot look stellar.
+
+
+### Participant-Level Hierarchical Gaussian Mixture Model
+
+Motivated by approximately unimodal **within-participant** timing distributions and bimodality in the **between-participant** distribution of medians, we replace the observation-level mixture with a participant-level mixture.
+
+**Likelihood**
+
+*Within-participant likelihood*
+
+Each participant has a single characteristic mean $\theta_i$, with residual variability $\sigma_i$:
+
+$$
+y_{ij}\mid\theta_i,\sigma_i\sim N(\theta_i,\sigma_i^2).
+$$
+
+*Between-participant mixture*
+
+Participants belong to one of two latent population groups:
+
+$$
+z_i\sim\operatorname{Bernoulli}(\pi_{\mathrm{fast}}).
+$$
+
+Their characteristic means follow:
+
+$$
+\theta_i\mid z_i=1\sim N(\mu_F,\tau_\mu^2)
+$$
+
+$$
+\theta_i\mid z_i=0\sim N(\mu_S,\tau_\mu^2).
+$$
+
+Here, $\tau_\mu$ captures between-participant variation within each group. The ordered population means are
+
+$$
+\mu_F=m-\Delta/2,\qquad
+\mu_S=m+\Delta/2,\qquad \Delta>0.
+$$
+
+**Priors**
+
+$$
+\begin{aligned}
+\pi_{\mathrm{fast}} &\sim \operatorname{Beta}(2,2),\\
+m &\sim N(\log120,0.4^2),\\
+\Delta &\sim \operatorname{HalfNormal}(0,0.65),\\
+\tau_\mu &\sim \operatorname{HalfNormal}(0,0.30).
+\end{aligned}
+$$
+
+Participant-specific residual variability follows:
+
+$$
+\begin{aligned}
+\log\sigma_i &= \gamma_0+\omega u_i,\\
+u_i &\sim N(0,1),\\
+\gamma_0 &\sim N(\log0.35,0.45^2),\\
+\omega &\sim \operatorname{HalfNormal}(0,0.40).
+\end{aligned}
+$$
+
+
+**Computation:** We analytically marginalize the latent group assignments and participant means, reducing HMC sampling complexity. The model uses cleaned 20–500 ms intervals.
+
+Given our limited domain expertise in behavioural science, we generally adopted weakly informative priors to regularize the hierarchical model without imposing overly restrictive assumptions about individual typing behaviour. Prior distributions were selected to allow substantial between-participant heterogeneity while discouraging implausibly extreme parameter values. Where possible, we relied on general statistical considerations and prior predictive reasoning rather than tuning priors to reproduce specific observed results. Nevertheless, some prior choices, particularly the location prior centered at \(\log(120)\), were informed by exploratory analysis of the same dataset.  In particular, this prior was motivated by the apparent bimodality in the i → o intervals. We therefore used 120 ms as a plausible geometric midpoint between the population component centers, rather than an arbitrary location. We regard this as a reasonable use of exploratory analysis to inform model construction and establish plausible parameter scales. Nevertheless, because the same data contributed to both prior specification and likelihood-based inference, we acknowledge the possibility of double use of information. To mitigate this concern, we adopted relatively broad priors and avoided tuning them to obtain particular posterior results. 
+
+## Sensitivity check
+
+We investigated transitions 2, 3 and found that those transitions had a substantial number of key key press above $500$ ms, we therefore further sensitivity analyses by fitting the model using all finite intervals and compare that fit to the fir on $20 - 500$ ms. 
+
+```{r}
+
+# ============================================================
+# Participant-level DMM: ALL FINITE INTERVALS
+# Sensitivity comparison against 20-500 ms model
+# ============================================================
+
+library(rstan)
+library(dplyr)
+library(knitr)
+
+stopifnot(
+  exists("stan_code_person"),
+  exists("fit_person"),
+  exists("out_dir")
+)
+
+# ------------------------------------------------------------
+# 1. Prepare all finite transition-4 observations
+# ------------------------------------------------------------
+
+data_path <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/action_attempts.csv"
+)
+
+raw_all <- read.csv(data_path, stringsAsFactors = FALSE)
+
+raw_all <- raw_all %>%
+  filter(is.finite(log_pp_4)) %>%
+  mutate(participant_id = as.character(participant_id))
+
+ids_all <- sort(unique(raw_all$participant_id))
+
+y_by_person_all <- split(
+  raw_all$log_pp_4,
+  factor(raw_all$participant_id, levels = ids_all)
+)
+
+n_all <- lengths(y_by_person_all)
+
+stan_data_all <- list(
+  I = length(ids_all),
+  n_i = as.integer(n_all),
+  y_bar = vapply(y_by_person_all, mean, numeric(1)),
+  sse = vapply(
+    y_by_person_all,
+    function(x) sum((x - mean(x))^2),
+    numeric(1)
+  ),
+
+  # Only used in generated quantities.
+  # Wide bounds make the PPC effectively untruncated.
+  lower_log = -100,
+  upper_log = 100,
+  fast_log = log(110)
+)
+
+cat("Observations:", sum(n_all), "\n")
+cat("Participants:", length(ids_all), "\n")
+
+# ------------------------------------------------------------
+# 2. Refit EXACTLY the same model specification
+# ------------------------------------------------------------
+
+fit_file_all <- file.path(
+  out_dir,
+  "participant_DMM_all_finite_fit.rds"
+)
+
+if (file.exists(fit_file_all)) {
+
+  fit_person_all <- readRDS(fit_file_all)
+
+} else {
+
+  model_all <- rstan::stan_model(
+    model_code = stan_code_person,
+    model_name = "participant_DMM_all_finite"
+  )
+
+  fit_person_all <- rstan::sampling(
+    object = model_all,
+    data = stan_data_all,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = 4,
+    seed = 20261208,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  saveRDS(fit_person_all, fit_file_all)
+}
+
+# ------------------------------------------------------------
+# 3. Compare posterior parameter estimates
+# ------------------------------------------------------------
+
+pars <- c(
+  "pi_fast",
+  "m",
+  "delta",
+  "tau_mu",
+  "gamma0",
+  "omega",
+  "mu_fast_pop",
+  "mu_slow_pop"
+)
+
+summ_clean <- rstan::summary(
+  fit_person,
+  pars = pars,
+  probs = c(0.025, 0.5, 0.975)
+)$summary
+
+summ_all <- rstan::summary(
+  fit_person_all,
+  pars = pars,
+  probs = c(0.025, 0.5, 0.975)
+)$summary
+
+comparison <- data.frame(
+  parameter = pars,
+  clean_median = summ_clean[pars, "50%"],
+  all_finite_median = summ_all[pars, "50%"],
+  clean_ESS = summ_clean[pars, "n_eff"],
+  all_finite_ESS = summ_all[pars, "n_eff"],
+  clean_Rhat = summ_clean[pars, "Rhat"],
+  all_finite_Rhat = summ_all[pars, "Rhat"],
+  row.names = NULL
+)
+
+knitr::kable(
+  comparison,
+  digits = 3,
+  caption = "20-500 ms versus all-finite DMM"
+)
+
+# ------------------------------------------------------------
+# 4. Sampler diagnostics
+# ------------------------------------------------------------
+
+sp_all <- rstan::get_sampler_params(
+  fit_person_all,
+  inc_warmup = FALSE
+)
+
+cat(
+  "Divergences:",
+  sum(vapply(
+    sp_all,
+    function(x) sum(x[, "divergent__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Treedepth hits:",
+  sum(vapply(
+    sp_all,
+    function(x) sum(x[, "treedepth__"] >= 12),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Total leapfrog steps:",
+  sum(vapply(
+    sp_all,
+    function(x) sum(x[, "n_leapfrog__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+rstan::traceplot(
+  fit_person_all,
+  pars = c(
+    "pi_fast", "m", "delta",
+    "tau_mu", "gamma0", "omega"
+  )
+)
+
+# ------------------------------------------------------------
+# 5. Posterior predictive checks: ALL finite data
+# ------------------------------------------------------------
+
+# The new fit uses effectively untruncated PPCs.
+# The fast/slow threshold remains 110 ms.
+
+observed_fast_all <- vapply(
+  y_by_person_all,
+  function(x) sum(x < log(110)),
+  integer(1)
+)
+
+observed_ppc <- c(
+  always_slow = sum(observed_fast_all == 0),
+  mixed = sum(
+    observed_fast_all > 0 &
+    observed_fast_all < n_all
+  ),
+  always_fast = sum(observed_fast_all == n_all),
+  total_fast = sum(observed_fast_all)
+)
+
+post_all <- rstan::extract(
+  fit_person_all,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep"
+  )
+)
+
+ppc_names <- c(
+  "n_always_slow_rep",
+  "n_mixed_rep",
+  "n_always_fast_rep",
+  "total_fast_rep"
+)
+
+ppc_all <- data.frame(
+  statistic = names(observed_ppc),
+  observed = as.numeric(observed_ppc),
+  predicted_median = vapply(
+    post_all[ppc_names],
+    median,
+    numeric(1)
+  ),
+  predicted_lo = vapply(
+    post_all[ppc_names],
+    function(x) unname(quantile(x, 0.025)),
+    numeric(1)
+  ),
+  predicted_hi = vapply(
+    post_all[ppc_names],
+    function(x) unname(quantile(x, 0.975)),
+    numeric(1)
+  ),
+  row.names = NULL
+)
+
+knitr::kable(
+  ppc_all,
+  digits = 2,
+  caption = "All-finite participant-level DMM PPC"
+)
+
+# ------------------------------------------------------------
+# 6. Check how well the model represents the tails
+# ------------------------------------------------------------
+
+draws_all <- rstan::extract(
+  fit_person_all,
+  pars = c("theta_rep", "sigma_i")
+)
+
+# Probability of an interval exceeding 500 ms,
+# for each participant and posterior draw.
+
+p_above500 <- 1 - pnorm(
+  log(500),
+  mean = draws_all$theta_rep,
+  sd = draws_all$sigma_i
+)
+
+# Expected number of >500 ms intervals in the sample
+expected_above500 <- rowSums(
+  sweep(p_above500, 2, n_all, "*")
+)
+
+cat(
+  "Observed intervals >500 ms:",
+  sum(raw_all$log_pp_4 > log(500)),
+  "\n"
+)
+
+cat(
+  "Posterior predictive expected count >500 ms:",
+  median(expected_above500),
+  "\n"
+)
+
+cat(
+  "95% interval for expected count:",
+  quantile(expected_above500, c(0.025, 0.975)),
+  "\n"
+)
+
+```
+
+Clearly, the fit becomes a lot worse once we allow all finite intervals.
+
+Next, since transitions 2 and 3 has a lot of intervals on the top end, we will try cutting only the very short intervals (below 20ms).
+
+
+```{r}
+
+# ============================================================
+# Participant-level DMM: retain all intervals >= 20 ms
+# No upper cutoff
+# ============================================================
+
+library(rstan)
+library(dplyr)
+library(knitr)
+
+stopifnot(
+  exists("stan_code_person"),
+  exists("fit_person"),
+  exists("fit_person_all"),
+  exists("out_dir")
+)
+
+# ------------------------------------------------------------
+# 1. Prepare data
+# ------------------------------------------------------------
+
+data_path <- paste0(
+  "/home/evo/McMaster/keystroke_proj/",
+  "scripts_evo/output/action_attempts.csv"
+)
+
+raw <- read.csv(data_path, stringsAsFactors = FALSE)
+
+raw_20plus <- raw %>%
+  filter(
+    is.finite(log_pp_4),
+    log_pp_4 >= log(20)
+  ) %>%
+  mutate(participant_id = as.character(participant_id))
+
+ids_20plus <- sort(unique(raw_20plus$participant_id))
+
+y_by_person_20plus <- split(
+  raw_20plus$log_pp_4,
+  factor(raw_20plus$participant_id, levels = ids_20plus)
+)
+
+n_20plus <- lengths(y_by_person_20plus)
+
+stan_data_20plus <- list(
+  I = length(ids_20plus),
+  n_i = as.integer(n_20plus),
+
+  y_bar = vapply(
+    y_by_person_20plus, mean, numeric(1)
+  ),
+
+  sse = vapply(
+    y_by_person_20plus,
+    function(x) sum((x - mean(x))^2),
+    numeric(1)
+  ),
+
+  # PPC only: condition on the retained range.
+  # There is no upper cutoff.
+  lower_log = log(20),
+  upper_log = 100,
+  fast_log = log(110)
+)
+
+cat("Observations:", sum(n_20plus), "\n")
+cat("Participants:", length(ids_20plus), "\n")
+cat("Removed below 20 ms:", nrow(raw) - nrow(raw_20plus), "\n")
+cat("Retained above 500 ms:",
+    sum(raw_20plus$log_pp_4 > log(500)), "\n")
+
+# ------------------------------------------------------------
+# 2. Fit the same Stan model
+# ------------------------------------------------------------
+
+fit_file_20plus <- file.path(
+  out_dir,
+  "participant_DMM_20plus_fit.rds"
+)
+
+if (file.exists(fit_file_20plus)) {
+
+  fit_person_20plus <- readRDS(fit_file_20plus)
+
+} else {
+
+  model_20plus <- rstan::stan_model(
+    model_code = stan_code_person,
+    model_name = "participant_DMM_20plus"
+  )
+
+  fit_person_20plus <- rstan::sampling(
+    object = model_20plus,
+    data = stan_data_20plus,
+    chains = 4,
+    iter = 3000,
+    warmup = 1500,
+    cores = 4,
+    seed = 20261208,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  saveRDS(fit_person_20plus, fit_file_20plus)
+}
+
+# ------------------------------------------------------------
+# 3. Compare parameters across all three models
+# ------------------------------------------------------------
+
+pars <- c(
+  "pi_fast", "m", "delta", "tau_mu",
+  "gamma0", "omega",
+  "mu_fast_pop", "mu_slow_pop"
+)
+
+get_summary <- function(fit) {
+  rstan::summary(
+    fit,
+    pars = pars,
+    probs = c(0.025, 0.5, 0.975)
+  )$summary
+}
+
+s_clean <- get_summary(fit_person)
+s_all <- get_summary(fit_person_all)
+s_20plus <- get_summary(fit_person_20plus)
+
+comparison_3 <- data.frame(
+  parameter = pars,
+  clean_20_500 = s_clean[pars, "50%"],
+  all_finite = s_all[pars, "50%"],
+  lower_20_only = s_20plus[pars, "50%"],
+  ESS_20plus = s_20plus[pars, "n_eff"],
+  Rhat_20plus = s_20plus[pars, "Rhat"],
+  row.names = NULL
+)
+
+knitr::kable(
+  comparison_3,
+  digits = 3,
+  caption = "Participant-level DMM sensitivity comparison"
+)
+
+# ------------------------------------------------------------
+# 4. Sampler diagnostics
+# ------------------------------------------------------------
+
+sp <- rstan::get_sampler_params(
+  fit_person_20plus,
+  inc_warmup = FALSE
+)
+
+cat(
+  "Divergences:",
+  sum(vapply(
+    sp,
+    function(x) sum(x[, "divergent__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Treedepth hits:",
+  sum(vapply(
+    sp,
+    function(x) sum(x[, "treedepth__"] >= 12),
+    numeric(1)
+  )),
+  "\n"
+)
+
+cat(
+  "Total leapfrog steps:",
+  sum(vapply(
+    sp,
+    function(x) sum(x[, "n_leapfrog__"]),
+    numeric(1)
+  )),
+  "\n"
+)
+
+rstan::traceplot(
+  fit_person_20plus,
+  pars = c(
+    "pi_fast", "m", "delta",
+    "tau_mu", "gamma0", "omega"
+  )
+)
+
+# ------------------------------------------------------------
+# 5. Posterior predictive checks
+# ------------------------------------------------------------
+
+observed_fast_20plus <- vapply(
+  y_by_person_20plus,
+  function(x) sum(x < log(110)),
+  integer(1)
+)
+
+observed_stats <- c(
+  always_slow = sum(observed_fast_20plus == 0),
+
+  mixed = sum(
+    observed_fast_20plus > 0 &
+    observed_fast_20plus < n_20plus
+  ),
+
+  always_fast = sum(
+    observed_fast_20plus == n_20plus
+  ),
+
+  total_fast = sum(observed_fast_20plus)
+)
+
+post <- rstan::extract(
+  fit_person_20plus,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep"
+  )
+)
+
+ppc_vars <- c(
+  "n_always_slow_rep",
+  "n_mixed_rep",
+  "n_always_fast_rep",
+  "total_fast_rep"
+)
+
+ppc_20plus <- data.frame(
+  statistic = names(observed_stats),
+  observed = as.numeric(observed_stats),
+
+  predicted_median = vapply(
+    post[ppc_vars], median, numeric(1)
+  ),
+
+  predicted_lo = vapply(
+    post[ppc_vars],
+    function(x) unname(quantile(x, 0.025)),
+    numeric(1)
+  ),
+
+  predicted_hi = vapply(
+    post[ppc_vars],
+    function(x) unname(quantile(x, 0.975)),
+    numeric(1)
+  ),
+
+  row.names = NULL
+)
+
+knitr::kable(
+  ppc_20plus,
+  digits = 2,
+  caption = "PPC: intervals >= 20 ms"
+)
+
+```
+
+Clearly, the fit is still not as a good as one might hope.
+
+Next, we will cap the top end at $1000$ ms.
+
+```{r}
+
+# ============================================================
+# Participant-level DMM: 20-1000 ms
+# Same model and priors, different upper cutoff
+# ============================================================
+
+library(dplyr)
+library(rstan)
+library(knitr)
+
+stopifnot(
+  exists("stan_code_person"),
+  exists("fit_person"),
+  exists("fit_person_all"),
+  exists("fit_person_20plus"),
+  exists("out_dir")
+)
+
+# ------------------------------------------------------------
+# 1. Prepare observations
+# ------------------------------------------------------------
+
+raw_20_1000 <- read.csv(
+  "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv",
+  stringsAsFactors = FALSE
+) %>%
+  mutate(participant_id = as.character(participant_id)) %>%
+  filter(
+    is.finite(log_pp_4),
+    log_pp_4 >= log(20),
+    log_pp_4 <= log(1000)
+  )
+
+ids_20_1000 <- sort(unique(raw_20_1000$participant_id))
+
+y_by_person_20_1000 <- split(
+  raw_20_1000$log_pp_4,
+  factor(raw_20_1000$participant_id, levels = ids_20_1000)
+)
+
+n_20_1000 <- lengths(y_by_person_20_1000)
+
+stan_data_20_1000 <- list(
+  I = length(ids_20_1000),
+  n_i = as.integer(n_20_1000),
+
+  y_bar = vapply(
+    y_by_person_20_1000, mean, numeric(1)
+  ),
+
+  sse = vapply(
+    y_by_person_20_1000,
+    function(x) sum((x - mean(x))^2),
+    numeric(1)
+  ),
+
+  # Bounds used in PPC only, not the likelihood
+  lower_log = log(20),
+  upper_log = log(1000),
+  fast_log = log(110)
+)
+
+cat("Observations:", sum(n_20_1000), "\n")
+cat("Participants:", length(ids_20_1000), "\n")
+cat("Excluded below 20 ms:",
+    sum(n_all) - sum(n_20plus), "\n")
+cat("Excluded above 1000 ms:",
+    sum(raw_20_1000$log_pp_4 > log(1000)), "\n")
+
+# ------------------------------------------------------------
+# 2. Fit model
+# ------------------------------------------------------------
+
+fit_file_20_1000 <- file.path(
+  out_dir,
+  "participant_DMM_20_1000_fit.rds"
+)
+
+if (file.exists(fit_file_20_1000)) {
+
+  fit_person_20_1000 <- readRDS(fit_file_20_1000)
+
+} else {
+
+  model_20_1000 <- rstan::stan_model(
+    model_code = stan_code_person,
+    model_name = "participant_DMM_20_1000"
+  )
+
+  fit_person_20_1000 <- rstan::sampling(
+    object = model_20_1000,
+    data = stan_data_20_1000,
+    chains = 4,
+    iter = 6000,
+    warmup = 3000,
+    cores = 4,
+    seed = 20261208,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 250
+  )
+
+  saveRDS(fit_person_20_1000, fit_file_20_1000)
+}
+
+# ------------------------------------------------------------
+# 3. Compare all four model specifications
+# ------------------------------------------------------------
+
+pars <- c(
+  "pi_fast", "m", "delta", "tau_mu",
+  "gamma0", "omega",
+  "mu_fast_pop", "mu_slow_pop"
+)
+
+get_medians <- function(fit) {
+  s <- rstan::summary(fit, pars = pars)$summary
+  s[pars, "50%"]
+}
+
+parameter_comparison <- data.frame(
+  parameter = pars,
+  clean_20_500 = get_medians(fit_person),
+  all_finite = get_medians(fit_person_all),
+  lower_20_only = get_medians(fit_person_20plus),
+  clean_20_1000 = get_medians(fit_person_20_1000),
+  row.names = NULL
+)
+
+knitr::kable(
+  parameter_comparison,
+  digits = 3,
+  caption = "DMM parameter sensitivity to measurement bounds"
+)
+
+print(
+  fit_person_20_1000,
+  pars = pars
+)
+
+# ------------------------------------------------------------
+# 4. Sampler diagnostics
+# ------------------------------------------------------------
+
+sp <- rstan::get_sampler_params(
+  fit_person_20_1000,
+  inc_warmup = FALSE
+)
+
+cat(
+  "Divergences:",
+  sum(vapply(
+    sp, function(x) sum(x[, "divergent__"]),
+    numeric(1)
+  )), "\n"
+)
+
+cat(
+  "Treedepth hits:",
+  sum(vapply(
+    sp, function(x) sum(x[, "treedepth__"] >= 12),
+    numeric(1)
+  )), "\n"
+)
+
+rstan::traceplot(
+  fit_person_20_1000,
+  pars = c(
+    "pi_fast", "m", "delta",
+    "tau_mu", "gamma0", "omega"
+  )
+)
+
+# ------------------------------------------------------------
+# 5. Posterior predictive checks
+# ------------------------------------------------------------
+
+observed_fast <- vapply(
+  y_by_person_20_1000,
+  function(x) sum(x < log(110)),
+  integer(1)
+)
+
+observed_stats <- c(
+  always_slow = sum(observed_fast == 0),
+  mixed = sum(
+    observed_fast > 0 &
+    observed_fast < n_20_1000
+  ),
+  always_fast = sum(observed_fast == n_20_1000),
+  total_fast = sum(observed_fast)
+)
+
+post <- rstan::extract(
+  fit_person_20_1000,
+  pars = c(
+    "n_always_slow_rep",
+    "n_mixed_rep",
+    "n_always_fast_rep",
+    "total_fast_rep"
+  )
+)
+
+ppc_vars <- c(
+  "n_always_slow_rep",
+  "n_mixed_rep",
+  "n_always_fast_rep",
+  "total_fast_rep"
+)
+
+ppc_20_1000 <- data.frame(
+  statistic = names(observed_stats),
+  observed = as.numeric(observed_stats),
+  predicted_median = vapply(
+    post[ppc_vars], median, numeric(1)
+  ),
+  predicted_lo = vapply(
+    post[ppc_vars],
+    function(x) unname(quantile(x, 0.025)),
+    numeric(1)
+  ),
+  predicted_hi = vapply(
+    post[ppc_vars],
+    function(x) unname(quantile(x, 0.975)),
+    numeric(1)
+  ),
+  row.names = NULL
+)
+
+knitr::kable(
+  ppc_20_1000,
+  digits = 2,
+  caption = "PPC: participant-level DMM, 20-1000 ms"
+)
+
+```
+
+## Longer run
+
+
+```{r}
+
+
+# Longer run for the 20-1000 ms participant-level DMM
+
+fit_file_long <- file.path(
+  out_dir,
+  "participant_DMM_20_1000_long_fit.rds"
+)
+
+if (file.exists(fit_file_long)) {
+
+  fit_person_20_1000_long <- readRDS(fit_file_long)
+
+} else {
+
+  compiled_long <- rstan::stan_model(
+    model_code = stan_code_person,
+    model_name = "participant_DMM_20_1000_long"
+  )
+
+  fit_person_20_1000_long <- rstan::sampling(
+    object = compiled_long,
+    data = stan_data_20_1000,
+    chains = 4,
+    iter = 8000,
+    warmup = 2000,
+    cores = 4,
+    seed = 20261208,
+    control = list(
+      adapt_delta = 0.98,
+      max_treedepth = 12
+    ),
+    refresh = 500
+  )
+
+  saveRDS(
+    fit_person_20_1000_long,
+    fit_file_long
+  )
+}
+
+print(
+  fit_person_20_1000_long,
+  pars = c("gamma0", "omega", "tau_mu", "delta")
+)
+
+rstan::traceplot(
+  fit_person_20_1000_long,
+  pars = c("gamma0", "omega")
+)
+
+sp_long <- rstan::get_sampler_params(
+  fit_person_20_1000_long,
+  inc_warmup = FALSE
+)
+
+cat("Divergences:",
+    sum(vapply(sp_long, function(x)
+      sum(x[, "divergent__"]), numeric(1))), "\n")
+
+cat("Treedepth hits:",
+    sum(vapply(sp_long, function(x)
+      sum(x[, "treedepth__"] >= 12), numeric(1))), "\n")
+
+
+
+# ============================================================
+# Posterior predictive checks: 20-1000 ms LONG RUN
+# ============================================================
+
+library(rstan)
+library(knitr)
+
+# ------------------------------------------------------------
+# 1. Observed statistics
+# ------------------------------------------------------------
+
+observed_fast_long <- vapply(
+  y_by_person_20_1000,
+  function(x) sum(x < log(110)),
+  integer(1)
+)
+
+observed_long <- c(
+  always_slow = sum(observed_fast_long == 0),
+
+  mixed = sum(
+    observed_fast_long > 0 &
+    observed_fast_long < n_20_1000
+  ),
+
+  always_fast = sum(
+    observed_fast_long == n_20_1000
+  ),
+
+  total_fast = sum(observed_fast_long)
+)
+
+# ------------------------------------------------------------
+# 2. Extract posterior predictive draws
+# ------------------------------------------------------------
+
+ppc_vars <- c(
+  "n_always_slow_rep",
+  "n_mixed_rep",
+  "n_always_fast_rep",
+  "total_fast_rep"
+)
+
+post_long <- rstan::extract(
+  fit_person_20_1000_long,
+  pars = ppc_vars
+)
+
+# ------------------------------------------------------------
+# 3. Summarize predictions
+# ------------------------------------------------------------
+
+summarize_draws <- function(x) {
+  c(
+    median = median(x),
+    lower = unname(quantile(x, 0.025)),
+    upper = unname(quantile(x, 0.975))
+  )
+}
+
+pred_summary <- t(vapply(
+  post_long[ppc_vars],
+  summarize_draws,
+  numeric(3)
+))
+
+ppc_long <- data.frame(
+  statistic = names(observed_long),
+  observed = as.numeric(observed_long),
+  predicted_median = pred_summary[, "median"],
+  predicted_lo = pred_summary[, "lower"],
+  predicted_hi = pred_summary[, "upper"],
+  row.names = NULL
+)
+
+knitr::kable(
+  ppc_long,
+  digits = 2,
+  caption = "Posterior predictive checks: 20-1000 ms, long run"
+)
+
+# ------------------------------------------------------------
+# 4. Visualize predictive distributions
+# ------------------------------------------------------------
+
+par(mfrow = c(2, 2))
+
+for (k in seq_along(ppc_vars)) {
+
+  hist(
+    post_long[[ppc_vars[k]]],
+    breaks = 25,
+    main = names(observed_long)[k],
+    xlab = "Replicated statistic",
+    col = "gray85",
+    border = "white"
+  )
+
+  abline(
+    v = observed_long[k],
+    col = "red",
+    lwd = 2
+  )
+}
+
+par(mfrow = c(1, 1))
+
+```
+

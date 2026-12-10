@@ -1,0 +1,835 @@
+---
+title: "Prior Predictive Simulation: Keystroke Hierarchical Model"
+author: "Tony"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_width: 7
+    fig_height: 4.5
+    latex_engine: pdflatex
+geometry: margin=1in
+fontsize: 11pt
+---
+
+# Inspecting BRMS default priors
+
+```{r}
+library(brms)
+library(dplyr)
+library(tidyr)
+
+# Load prepared keystroke data
+data <- read.csv("/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv")
+
+# Convert from one row per attempt to one row per interval
+long_data <- data %>%
+  pivot_longer(
+    cols = starts_with("log_pp_"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(
+    participant_id = factor(participant_id),
+    transition = factor(transition)
+  )
+
+# Inspect brms default priors
+get_prior(
+  log_pp ~ transition + (1 | participant_id),
+  data = long_data,
+  family = gaussian()
+)
+```
+
+1. Model specification
+
+We begin with a Gaussian hierarchical model for log-transformed press-to-press intervals:
+
+$$
+y_{iak}=\alpha+\delta_k+b_i+\epsilon_{iak},
+$$
+
+where $b_i\sim\mathcal N(0,\tau_\mu^2)$ represents participant-specific deviations, $\delta_k$ represents key-transition effects, and $\epsilon_{iak}\sim\mathcal N(0,\sigma^2)$ represents within-participant residual variation.
+
+
+2. Prior specifications
+
+We compare five scenarios:
+
+- Default brms priors: independent half-Student's t(3, 2.5).
+
+- Independent half-normal priors with scale 0.5.
+
+- Independent half-Student's t(3, 0.5).
+
+- Beta(1,1) prior on variance allocation.
+
+- Beta(2,2) prior on variance allocation.
+
+For the Beta approaches, we define:
+
+$$
+\rho=\frac{\tau_\mu^2}{\tau_\mu^2+\sigma^2},
+\qquad
+S=\sqrt{\tau_\mu^2+\sigma^2},
+$$
+
+and recover the variance components using:
+
+$$
+\tau_\mu=S\sqrt{\rho},
+\qquad
+\sigma=S\sqrt{1-\rho}.
+$$
+
+This separates prior beliefs about total variability from beliefs about its allocation.
+
+3. Calibration of total variability
+
+For the Beta scenarios, a half-normal prior on $S$ is calibrated to match the median total SD induced by the independent half-Student's t(3, 0.5) priors.
+
+This makes the scenarios more comparable, although matching medians does not guarantee identical distributions of total SD.
+
+"Holding everything else constant."
+
+4. Prior predictive simulation
+
+For each scenario, we generate 1,500 independent parameter draws. Each draw defines a hypothetical population of 85 participants, with three typing attempts and five key transitions per attempt.
+
+The simulation proceeds by drawing population parameters, participant-specific effects, transition effects, and residual errors. These are combined to generate hypothetical log-PP observations according to the hierarchical model.
+
+
+5. Initial prior predictive comparisons
+
+Three plots summarize the implications of the different priors:
+
+- Total SD: The default brms prior permits substantially greater total variability than the alternatives.
+
+- Variance allocation: Independent SD priors induce U-shaped distributions over $\rho$, Beta(1,1) is uniform, and Beta(2,2) favours balanced allocations.
+
+- Simulated log-PP intervals: The two Beta approaches generate nearly identical marginal distributions despite implying different variance allocations.
+
+The third result suggests that pooled prior predictive distributions can conceal differences in the hierarchical structure.
+
+6. Participant-level simulation
+
+To investigate this further, we compare Beta(1,1) and Beta(2,2) while holding total SD fixed at $S=0.582$, the observed transition-adjusted SD used as an illustrative reference.
+
+We simulate participant-specific means and within-participant variability, then examine their distributions across repeated simulations.
+
+Both priors produce similar median participant-level variability, but Beta(1,1) allows a wider range of outcomes. Beta(2,2) assigns less probability to scenarios where either between-participant or within-participant variation almost completely dominates.
+
+This demonstrates why prior predictive checks should examine scientifically relevant hierarchical summaries, rather than relying exclusively on the marginal distribution of individual observations.
+
+# Prior predictive simulation
+
+## Objectives
+
+This analysis investigates how different prior specifications influence the distribution of simulated keystroke timing observations.
+
+
+We focus on two comparisons:
+
+1. **Half-normal versus half-Student's t priors:** Compare the implications of independent half-normal and half-Student's t priors on the between-participant standard deviation ($\tau_\mu$) and within-participant residual standard deviation ($\sigma$).
+
+2. **Default `brms` priors versus Beta variance split:** Compare the default `brms` half-Student's t priors with Dr. Bolker's suggested approach of assigning a Beta prior to the proportion of total variance attributable to between-participant differences.
+
+The variance proportion is defined as
+
+$$
+\rho = \frac{\tau_\mu^2}{\tau_\mu^2+\sigma^2}.
+$$
+
+Under the Beta approach, we specify a separate prior on the total standard deviation $S$, then recover the individual components:
+
+$$
+\tau_\mu = S\sqrt{\rho},
+\qquad
+\sigma = S\sqrt{1-\rho}.
+$$
+
+
+
+The observation likelihood is assumed to be Gaussian across all scenarios. Only the priors on the variance components differ.
+
+
+The primary goal is to investigate:
+
+- Whether the default `brms` priors generate scientifically plausible keystroke intervals.
+- How heavier tails in Student's t priors affect simulated variability.
+- What implicit variance proportions arise from independent priors on standard deviations.
+- How explicit Beta priors change the allocation of variance between participants and within participants.
+
+
+
+
+```{r}
+
+args <- commandArgs(trailingOnly = TRUE)
+fit_brms <- "--fit-brms" %in% args
+args <- args[args != "--fit-brms"]
+input_path <- if (length(args) >= 1L) args[1L] else "/home/evo/McMaster/keystroke_proj/scripts_evo/output/action_attempts.csv"
+output_dir <- if (length(args) >= 2L) args[2L] else "/home/evo/McMaster/keystroke_proj/scripts_evo/output/prior_predictive_action"
+if (!file.exists(input_path)) stop("Missing prepared CSV: ", input_path)
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+set.seed(111)
+data <- read.csv(input_path, stringsAsFactors = FALSE)
+pp_cols <- grep("^log_pp_[0-9]+$", names(data), value = TRUE)
+pp_cols <- pp_cols[order(as.integer(sub("log_pp_", "", pp_cols)))]
+if (length(pp_cols) < 2L || !"participant_id" %in% names(data)) {
+  stop("Expected participant_id and multiple log_pp_k columns in ", input_path)
+}
+stopifnot(all(vapply(data[pp_cols], is.numeric, logical(1))))
+K <- length(pp_cols)
+P <- length(unique(data$participant_id))
+
+# All runs use identical proper priors for the baseline transition (alpha)
+# and the other transition offsets. These are informed by EDA,
+# not independent scientific priors
+
+ALPHA_CENTER <- 5.2
+ALPHA_SD <- 0.35
+DELTA_SD <- 0.35
+
+N_DRAWS <- 1500L
+ATTEMPTS_PER_PARTICIPANT <- 3L
+# Illustrative limits for a check
+INTERVAL_LO_MS <- 20
+INTERVAL_HI_MS <- 2000
+
+rhalf_normal <- function(n, scale) abs(rnorm(n, 0, scale))
+rhalf_t <- function(n, df, scale) abs(rt(n, df = df) * scale)
+
+# To compare Beta allocation with half-t(3,0,.5) SD priors, match the
+# MEDIAN TOTAL SD S = sqrt(tau^2 + sigma^2). 
+ref_tau <- rhalf_t(100000, 3, 0.5)
+ref_sigma <- rhalf_t(100000, 3, 0.5)
+ref_median_S <- median(sqrt(ref_tau^2 + ref_sigma^2))
+beta_S_scale <- ref_median_S / qnorm(0.75) # median(abs(N(0,s))) = s*qnorm(.75)
+
+scenario_names <- c(
+  "brms_default_sd_t3_2.5",
+  "independent_halfnormal_0.5",
+  "independent_halft3_0.5",
+  "beta_1_1_allocation",
+  "beta_2_2_allocation"
+)
+
+sample_variance_scales <- function(scenario, n) {
+  if (scenario == "brms_default_sd_t3_2.5") {
+    tau <- rhalf_t(n, 3, 2.5)
+    sigma <- rhalf_t(n, 3, 2.5)
+  } else if (scenario == "independent_halfnormal_0.5") {
+    tau <- rhalf_normal(n, 0.5)
+    sigma <- rhalf_normal(n, 0.5)
+  } else if (scenario == "independent_halft3_0.5") {
+    tau <- rhalf_t(n, 3, 0.5)
+    sigma <- rhalf_t(n, 3, 0.5)
+  } else if (scenario %in% c("beta_1_1_allocation", "beta_2_2_allocation")) {
+    ab <- if (scenario == "beta_1_1_allocation") 1 else 2
+    rho <- rbeta(n, ab, ab)
+    S <- rhalf_normal(n, beta_S_scale)
+    tau <- S * sqrt(rho)
+    sigma <- S * sqrt(1 - rho)
+  } else stop("Unknown scenario ", scenario)
+  S <- sqrt(tau^2 + sigma^2)
+  rho <- tau^2 / S^2
+  data.frame(scenario = scenario, tau = tau, sigma = sigma,
+             S = S, rho = rho, stringsAsFactors = FALSE)
+}
+
+cat("Prepared attempts:", nrow(data), " participants:", P, " transitions:", K, "\n")
+cat("Reference median total SD from half-t(3,0,0.5) priors:",
+    round(ref_median_S, 3), "\n")
+cat("Beta-model half-normal scale calibrated to same median total SD:",
+    round(beta_S_scale, 3), "\n")
+
+all_pars <- vector("list", length(scenario_names))
+all_predictions <- vector("list", length(scenario_names))
+summary_list <- vector("list", length(scenario_names))
+
+for (s in seq_along(scenario_names)) {
+  scenario <- scenario_names[s]
+  pars <- sample_variance_scales(scenario, N_DRAWS)
+  # Reuse design of P participants and K transitions, 3 attempts per person.
+  # This is a balanced miniature replication of the fixed-password setup.
+  # Each population draw creates its own alpha, transition effects, and b_i.
+  alpha <- rnorm(N_DRAWS, ALPHA_CENTER, ALPHA_SD)
+  pars$alpha <- alpha
+  prediction_subset <- numeric(0)
+  all_prop_below <- numeric(N_DRAWS)
+  all_prop_above <- numeric(N_DRAWS)
+  mean_log_y <- numeric(N_DRAWS)
+  n_out <- min(20L, P * ATTEMPTS_PER_PARTICIPANT * K)
+
+# Data generation
+  for (j in seq_len(N_DRAWS)) {
+    delta <- c(0, rnorm(K - 1L, 0, DELTA_SD))
+    participant_offset <- rnorm(P, 0, pars$tau[j])
+    # 1 vectorized row per interval, K transitions each repeated A times.
+    # Replicate each subject effect over all attempts and transitions.
+    subj_term <- rep(participant_offset, each = ATTEMPTS_PER_PARTICIPANT * K)
+    transition_term <- rep(rep(delta, times = ATTEMPTS_PER_PARTICIPANT), times = P)
+    log_y <- alpha[j] + subj_term + transition_term +
+      rnorm(length(subj_term), 0, pars$sigma[j])
+    all_prop_below[j] <- mean(log_y < log(INTERVAL_LO_MS))
+    all_prop_above[j] <- mean(log_y > log(INTERVAL_HI_MS))
+    mean_log_y[j] <- mean(log_y)
+    prediction_subset <- c(prediction_subset, sample(log_y, n_out))
+  }
+
+  pars$frac_below_lo <- all_prop_below
+  pars$frac_above_hi <- all_prop_above
+  pars$mean_pred_log_pp <- mean_log_y
+  all_pars[[s]] <- pars
+  all_predictions[[s]] <- data.frame(
+    scenario = scenario,
+    log_pp = prediction_subset
+  )
+  summary_list[[s]] <- data.frame(
+    scenario = scenario,
+    median_tau = median(pars$tau),
+    median_sigma = median(pars$sigma),
+    median_total_SD = median(pars$S),
+    rho_q05 = unname(quantile(pars$rho, 0.05)),
+    rho_median = median(pars$rho),
+    rho_q95 = unname(quantile(pars$rho, 0.95)),
+    mean_fraction_below_20ms = mean(pars$frac_below_lo),
+    mean_fraction_above_2000ms = mean(pars$frac_above_hi),
+    p_fraction_over_10pct_outside_range = mean(
+      (pars$frac_below_lo + pars$frac_above_hi) > 0.10
+    )
+  )
+}
+
+parameter_draws <- do.call(rbind, all_pars)
+prior_predictive <- do.call(rbind, all_predictions)
+summary <- do.call(rbind, summary_list)
+write.csv(parameter_draws, file.path(output_dir, "prior_parameter_draws.csv"), row.names = FALSE)
+write.csv(prior_predictive, file.path(output_dir, "prior_predictive_log_pp_samples.csv"), row.names = FALSE)
+write.csv(summary, file.path(output_dir, "prior_summary.csv"), row.names = FALSE)
+
+cat("\nPRIOR PREDICTIVE SUMMARY (illustrative limits 20 to 2000 ms):\n")
+print(summary, row.names = FALSE, digits = 3)
+
+
+colors <- c("#4B6EAF", "#2B8A6E", "#C47A31", "#9D61A6", "#C14D63")
+labels <- c("brms SD default: half-t(3,2.5)",
+            "Independent half-normal(0.5)",
+            "Independent half-t(3,0.5)",
+            "Beta(1,1) share + total SD prior",
+            "Beta(2,2) share + total SD prior")
+
+png(file.path(output_dir, "rho_prior_comparison.png"), 1100, 750)
+xx <- seq(0.002, 0.998, length.out = 400)
+plot(NA, xlim = c(0, 1), ylim = c(0, 6), xlab = "Between-participant variance share rho",
+     ylab = "Prior density", main = "Implied versus explicit priors on variance allocation")
+for (i in seq_along(all_pars)) {
+  dd <- density(all_pars[[i]]$rho, from = 0, to = 1, n = 600, adjust = 1.4)
+  lines(dd$x, dd$y, col = colors[i], lwd = 2)
+}
+legend("topright", legend = labels, col = colors, lwd = 2, cex = .82, bty = "n")
+dev.off()
+
+png(file.path(output_dir, "total_sd_prior_comparison.png"), 1100, 750)
+plot(NA, xlim = c(0, 6), ylim = c(0, 1.6), xlab = "Total SD S = sqrt(tau^2 + sigma^2)",
+     ylab = "Prior density", main = "Total SD prior: showing S from 0 to 6")
+for (i in seq_along(all_pars)) {
+  dd <- density(all_pars[[i]]$S, from = 0, to = 6, n = 600, adjust = 1.4)
+  lines(dd$x, dd$y, col = colors[i], lwd = 2)
+}
+legend("topright", legend = labels, col = colors, lwd = 2, cex = .82, bty = "n")
+dev.off()
+
+png(file.path(output_dir, "prior_predictive_log_pp.png"), 1100, 750)
+plot(NA, xlim = c(log(20), log(2000)), ylim = c(0, 1),
+     xlab = "Simulated log press-to-press interval (ms)", ylab = "Density",
+     main = "Prior predictive distributions (central plotting window)")
+for (i in seq_along(all_predictions)) {
+  dd <- density(all_predictions[[i]]$log_pp, from = log(20), to = log(2000),
+                n = 600, adjust = 1.5)
+  lines(dd$x, dd$y, col = colors[i], lwd = 2)
+}
+legend("topright", legend = labels, col = colors, lwd = 2, cex = .82, bty = "n")
+dev.off()
+
+# brms prior-only runs  
+if (fit_brms) {
+  if (!requireNamespace("brms", quietly = TRUE)) {
+    stop("--fit-brms requested: install.packages('brms') first")
+  }
+  # sample_prior='only' 
+  thin_data <- data[!duplicated(data$participant_id), , drop = FALSE]
+  n_thin <- nrow(thin_data)
+  long_data <- data.frame(
+    log_pp = unlist(thin_data[pp_cols], use.names = FALSE),
+    participant_id = factor(rep(thin_data$participant_id, times = K)),
+    transition = factor(rep(pp_cols, each = n_thin), levels = pp_cols)
+  )
+  form <- brms::bf(log_pp ~ 0 + Intercept + transition + (1 | participant_id))
+  common_priors <- c(
+    brms::set_prior(sprintf("normal(0, %.6f)", DELTA_SD), class = "b"),
+    brms::set_prior(sprintf("normal(%.6f, %.6f)", ALPHA_CENTER, ALPHA_SD),
+                    class = "b", coef = "Intercept")
+  )
+  fit_specs <- list(
+    brms_default_sd_t3_2.5 = "student_t(3, 0, 2.5)",
+    independent_halfnormal_0.5 = "normal(0, 0.5)",
+    independent_halft3_0.5 = "student_t(3, 0, 0.5)"
+  )
+  for (nm in names(fit_specs)) {
+    message("Optional brms prior-only simulation: ", nm)
+    priors <- c(
+      common_priors,
+      brms::set_prior(fit_specs[[nm]], class = "sd"),
+      brms::set_prior(fit_specs[[nm]], class = "sigma")
+    )
+    print(brms::get_prior(form, data = long_data, family = brms::gaussian()))
+    fit <- brms::brm(
+      formula = form, data = long_data, family = brms::gaussian(),
+      prior = priors, sample_prior = "only",
+      chains = 2, cores = 2, iter = 1000, warmup = 500,
+      seed = 20261121, refresh = 0
+    )
+    print(brms::prior_summary(fit))
+    saveRDS(fit, file.path(output_dir, paste0("brms_prior_only_", nm, ".rds")))
+    p <- brms::pp_check(fit, type = "dens_overlay", ndraws = 25)
+    if (requireNamespace("ggplot2", quietly = TRUE)) {
+      ggplot2::ggsave(file.path(output_dir, paste0("brms_ppcheck_", nm, ".png")),
+                      plot = p, width = 9, height = 6, dpi = 125)
+    }
+  }
+}
+
+cat("\nSaved outputs to: ", normalizePath(output_dir), "\n", sep = "")
+
+```
+
+\newpage
+
+## Initial Results
+
+### 1. Prior on Total Standard Deviation
+
+![Total SD prior comparison](/home/evo/McMaster/keystroke_proj/scripts_evo/output/prior_predictive_action/total_sd_prior_comparison.png){width=65%}
+
+The default `brms` prior permits substantially greater total variability than the alternatives, while the half-normal and Beta-allocation approaches concentrate on smaller values of $S$.
+
+\newpage
+
+### 2. Prior on Variance Allocation
+
+![Variance allocation prior comparison](/home/evo/McMaster/keystroke_proj/scripts_evo/output/prior_predictive_action/rho_prior_comparison.png){width=65%}
+
+Independent priors on standard deviations induce U-shaped distributions over the between-participant variance proportion $\rho$, whereas Beta(1,1) assigns uniform density and Beta(2,2) is substantially more certain.
+
+\newpage
+
+### 3. Prior Predictive Distribution of Keystroke Intervals
+
+![Prior predictive log-PP distributions](/home/evo/McMaster/keystroke_proj/scripts_evo/output/prior_predictive_action/prior_predictive_log_pp.png){width=65%}
+
+The Beta(1,1) and Beta(2,2) scenarios generate nearly identical marginal distributions of keystroke intervals despite expressing different beliefs about the allocation of variability.
+
+## Summary and Questions for Discussion
+
+The prior predictive simulations suggest that the default brms priors are excessively diffuse for our initial keystroke model, generating substantially more extreme typing intervals than the alternatives.
+
+Regarding the choice between half-normal and half-Student's t priors, I am currently leaning toward the half-normal. My initial intuition was that human behaviour might justify heavier tails, since unusually long pauses and other extreme typing behaviours are certainly possible. The half-Student's t prior assigns greater probability to unusually large standard deviations, whereas I am less certain that such extreme population-level variability is plausible. I therefore think the half-normal provides a reasonable starting point.
+
+The variance-allocation comparison is particularly interesting. Independently specified standard-deviation priors induce U-shaped distributions over the proportion of variance attributable to between-participant differences. This implies relatively high prior probability that either between-participant or within-participant variation dominates. In contrast, Beta(1,1) assigns uniform density to all possible allocations, while Beta(2,2) favours more balanced contributions from the two sources.
+
+Beta(2,2) stands out to me because it expresses a preference for neither source of variation completely dominating the other. However, I am uncertain whether this preference is scientifically justified. 
+
+
+At this stage, my preference is to move away from the default brms variance priors and consider a more concentrated, light-tailed prior for total variability. However, I remain uncertain about the appropriate prior on the variance allocation itself, particularly whether Beta(1,1) or Beta(2,2) better represents reasonable prior beliefs. I would appreciate Dr. Bolker's thoughts on whether there are substantive reasons to favour one allocation over another.
+
+
+## Additional Prior Predictive Checks: Participant-Level Variation
+
+The previous prior predictive simulations showed that Beta(1,1) and Beta(2,2) produce nearly identical marginal distributions of individual keystroke intervals. However, this does not imply that they make identical predictions about the variation between and within participants.
+
+To investigate this, I hold the total standard deviation fixed at $S=0.582$ and compare the distributions of participant-level means and within-participant variability.
+
+The variance components are defined as:
+
+$$
+\tau_\mu=S\sqrt{\rho},
+\qquad
+\sigma=S\sqrt{1-\rho}.
+$$
+
+This allows us to isolate the effect of the variance-allocation prior while keeping total variability constant.
+
+```{r participant-prior-setup, include=FALSE}
+set.seed(111)
+
+B <- 9500L
+P <- 85L
+M <- 15L
+S <- 0.582
+
+simulate_summary <- function(shape) {
+  rho <- rbeta(B, shape, shape)
+
+  tau <- S * sqrt(rho)
+  sigma <- S * sqrt(1 - rho)
+
+  # Simulate participant-specific random intercepts
+  b <- matrix(rnorm(B * P), nrow = B) * tau
+
+  # Sampling variation in participant means
+  mean_eps <- matrix(rnorm(B * P), nrow = B) *
+    (sigma / sqrt(M))
+
+  participant_means <- b + mean_eps
+
+  # SD across observed participant means 
+  demeaned <- sweep(
+    participant_means,
+    1,
+    rowMeans(participant_means),
+    "-"
+  )
+
+  between_sd <- sqrt(rowMeans(demeaned^2))
+
+  # Pooled within-participant SD 
+  within_sd <- sqrt(
+    sigma^2 *
+      rchisq(B, df = P * (M - 1)) /
+      (P * M)
+  )
+
+  data.frame(
+    prior = sprintf("Beta(%s,%s)", shape, shape),
+    rho = rho,
+    between_sd = between_sd,
+    within_sd = within_sd
+  )
+}
+
+sim1 <- simulate_summary(1)
+sim2 <- simulate_summary(2)
+
+fmt <- function(x) {
+  sprintf(
+    "%.3f [%.3f, %.3f]",
+    median(x),
+    quantile(x, 0.05),
+    quantile(x, 0.95)
+  )
+}
+
+plot_compare <- function(column, xlab, main) {
+  x1 <- sim1[[column]]
+  x2 <- sim2[[column]]
+
+  d1 <- density(x1, from = 0, to = 0.68, n = 400)
+  d2 <- density(x2, from = 0, to = 0.68, n = 400)
+
+  plot(
+    d1,
+    xlim = c(0, 0.68),
+    ylim = c(0, max(d1$y, d2$y) * 1.05),
+    lwd = 2,
+    col = "#2672B8",
+    main = main,
+    xlab = xlab,
+    ylab = "Density across simulated datasets"
+  )
+
+  lines(d2, lwd = 2, col = "#E3862C")
+
+  legend(
+    "topleft",
+    legend = c("Beta(1,1)", "Beta(2,2)"),
+    col = c("#2672B8", "#E3862C"),
+    lwd = 2,
+    bty = "n"
+  )
+}
+```
+
+### 1. Spread of Participant-Level Means
+
+```{r participant-means, echo=FALSE, fig.align='center', out.width='70%'}
+plot_compare(
+  "between_sd",
+  "SD across 85 participant means (log PP)",
+  "Prior predictive: between-participant dispersion"
+)
+```
+
+
+### 2. Within-Participant Variability
+
+```{r within-dispersion, echo=FALSE, fig.align='center', out.width='70%'}
+plot_compare(
+  "within_sd",
+  "Root mean within-participant variance (log PP)",
+  "Prior predictive: within-participant dispersion"
+)
+```
+
+
+
+### Results
+
+The results indicate that Beta(1,1) and Beta(2,2) produce similar central predictions but differ in the range of participant-level variability they permit. Beta(1,1) assigns greater probability to extreme variance allocations, whereas Beta(2,2) favours more balanced contributions from within- and between-participant variation.
+
+I would like to discuss whether there are substantive reasons to favour one allocation over the other.
+
+
+# Discussion notes
+
+- The distribution of the sum of the uniforms (beta(1,1)) is beta(2,2)
+
+- Agree with me on the light tails?
+
+- Not certain about beta(1,1) or (2,2), lean towards weaker priors. Assuming that we are given no expertise knowledge.
+
+- beta(1,1) is weaker?
+
+- sensitivity analysis after
+
+- Dirichlet? (sum of shape should be 2)
+
+- intuition for beta? (ratio of gamma)
+
+- fit the model.
+
+- maybe a bit a narrow?
+
+- coefficients of variance of key press?
+
+- ggplot non log values
+
+## Coefficients of variance
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+base_dir <- "/home/evo/McMaster/keystroke_proj/scripts_evo/output"
+sim_dir <- file.path(base_dir, "prior_predictive_action")
+
+# Observed intervals, converted back to milliseconds
+observed <- read.csv(file.path(base_dir, "action_attempts.csv")) %>%
+  pivot_longer(
+    cols = matches("^log_pp_[0-9]+$"),
+    names_to = "transition",
+    values_to = "log_pp"
+  ) %>%
+  mutate(interval_ms = exp(log_pp)) %>%
+  filter(is.finite(interval_ms), interval_ms > 0)
+
+# A. Observed CV for each key transition
+observed_cv <- observed %>%
+  group_by(transition) %>%
+  summarise(
+    n = n(),
+    mean_ms = mean(interval_ms),
+    sd_ms = sd(interval_ms),
+    cv = sd_ms / mean_ms,
+    .groups = "drop"
+  )
+
+print(observed_cv)
+
+# B. Observed within-participant CV, for each transition
+within_person_cv <- observed %>%
+  group_by(participant_id, transition) %>%
+  summarise(
+    n = n(),
+    cv = sd(interval_ms) / mean(interval_ms),
+    .groups = "drop"
+  ) %>%
+  filter(n >= 5, is.finite(cv)) %>%
+  group_by(transition) %>%
+  summarise(
+    participants = n(),
+    median_cv = median(cv),
+    q05 = quantile(cv, 0.05),
+    q95 = quantile(cv, 0.95),
+    .groups = "drop"
+  )
+
+print(within_person_cv)
+
+# C. CVs implied by each of our prior scenarios
+pars <- read.csv(file.path(sim_dir, "prior_parameter_draws.csv"))
+
+prior_cv <- pars %>%
+  mutate(
+    cv_within = sqrt(expm1(sigma^2)),
+    cv_marginal = sqrt(expm1(S^2))
+  ) %>%
+  group_by(scenario) %>%
+  summarise(
+    median_cv_within = median(cv_within, na.rm = TRUE),
+    median_cv_marginal = median(cv_marginal, na.rm = TRUE),
+    p_marginal_cv_over_1 = mean(cv_marginal > 1),
+    .groups = "drop"
+  )
+
+print(prior_cv)
+
+```
+
+## Replotting in non log values
+
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+# Load existing simulated intervals
+predicted <- read.csv(
+  file.path(sim_dir, "prior_predictive_log_pp_samples.csv")
+) %>%
+  mutate(interval_ms = exp(log_pp))
+
+# Report the mass outside the plotting window
+tail_summary <- predicted %>%
+  group_by(scenario) %>%
+  summarise(
+    below_20ms = mean(interval_ms < 20),
+    above_2000ms = mean(interval_ms > 2000),
+    .groups = "drop"
+  )
+
+print(tail_summary)
+
+# Evaluate densities over 0-2000 ms using the same
+# bandwidth for observed and predicted distributions.
+# Importantly, we do not discard observations outside
+# this window before estimating the densities.
+density_curves <- predicted %>%
+  group_by(scenario) %>%
+  group_modify(~{
+    d <- density(
+      .x$interval_ms[is.finite(.x$interval_ms)],
+      from = 0, to = 2000, n = 600, bw = 40
+    )
+    data.frame(interval_ms = d$x, density = d$y)
+  }) %>%
+  ungroup()
+
+obs_d <- density(
+  observed$interval_ms,
+  from = 0, to = 2000, n = 600, bw = 40
+)
+
+observed_curve <- data.frame(
+  interval_ms = obs_d$x,
+  density = obs_d$y
+)
+
+# Five-panel original-scale comparison
+p <- ggplot(
+  density_curves,
+  aes(x = interval_ms, y = density)
+) +
+  geom_line(linewidth = 0.9, color = "steelblue") +
+  geom_line(
+    data = observed_curve,
+    aes(x = interval_ms, y = density),
+    inherit.aes = FALSE,
+    linetype = "dashed",
+    color = "black",
+    linewidth = 0.9
+  ) +
+  facet_wrap(~scenario, ncol = 2) +
+  labs(
+    title = "Prior predictive keystroke intervals",
+    subtitle = "Blue: simulated | Black dashed: observed",
+    x = "Press-to-press interval (milliseconds)",
+    y = "Density"
+  ) +
+  theme_minimal(base_size = 12)
+
+print(p)
+
+ggsave(
+  file.path(sim_dir, "prior_predictive_original_ms.png"),
+  p, width = 11, height = 9, dpi = 150
+)
+
+```
+
+```{r}
+
+# Observed intervals: original millisecond scale
+observed_tails <- observed %>%
+  group_by(transition) %>%
+  summarise(
+    median_ms = median(interval_ms),
+    q95_ms = quantile(interval_ms, 0.95),
+    q99_ms = quantile(interval_ms, 0.99),
+    below_20ms = mean(interval_ms < 20),
+    above_1000ms = mean(interval_ms > 1000),
+    above_2000ms = mean(interval_ms > 2000),
+    .groups = "drop"
+  )
+
+print(observed_tails)
+
+# Compare with prior predictive simulations
+predicted_tails <- predicted %>%
+  group_by(scenario) %>%
+  summarise(
+    median_ms = median(interval_ms),
+    q95_ms = quantile(interval_ms, 0.95),
+    q99_ms = quantile(interval_ms, 0.99),
+    below_20ms = mean(interval_ms < 20),
+    above_1000ms = mean(interval_ms > 1000),
+    above_2000ms = mean(interval_ms > 2000),
+    .groups = "drop"
+  )
+
+print(predicted_tails)
+
+```
+
+1. Coefficient of Variation: Observed Data
+
+We calculated the coefficient of variation (CV) for each key transition on the original millisecond scale.
+
+The CVs ranged from 0.656 to 2.27, with particularly high values for t → i (1.51) and i → o (2.27). This suggests substantial differences in observed variability across transitions, potentially driven by extreme observations.
+
+2. Within-Participant Coefficient of Variation
+
+We then calculated CVs separately for each participant and transition.
+
+The median within-participant CVs were considerably lower, ranging from 0.304 to 0.412. This suggests that the high pooled CVs may reflect between-participant differences or unusually variable observations from a subset of participants, rather than uniformly high within-person variability.
+
+3. Prior-Implied Coefficients of Variation
+
+We calculated the CVs implied by our prior distributions under the lognormal model.
+
+Excluding the default brms priors, median within-participant CVs ranged from approximately 0.35 to 0.48, broadly comparable to the observed participant-level medians. The default brms priors implied substantially greater variability.
+
+These comparisons are preliminary because the observed sample CVs and model-implied population CVs are not directly equivalent.
+
+4. Prior Predictive Distributions in Milliseconds
+
+We replotted the simulated and observed intervals on the original millisecond scale using ggplot2.
+
+The simulated distributions generally had lower, broader peaks than the observed distribution, with more probability assigned to extreme intervals.
+
+This suggests that the apparent discrepancy is not simply insufficient variability. Instead, the simulated distributions may be too dispersed around typical typing times.
+
+5. Upper-Tail and Quantile Analysis
+
+Finally, we compared observed and simulated timing quantiles.
+
+The observed 95th percentiles ranged from 240 to 515 ms across transitions. In contrast, the half-normal prior produced a pooled simulated 95th percentile of 714 ms, while the Beta and half-t(3, 0.5) scenarios produced values around 1,080–1,100 ms.
+
+Similarly, the observed proportions exceeding 2,000 ms ranged from approximately 0.04% to 0.42%, compared with 0.63% under the half-normal and approximately 2.5% under the Beta scenarios.
+
+These results suggest that our prior predictive distributions permit more extreme intervals than are observed, although the pooled simulations and transition-specific observations are not perfectly matched comparisons.
